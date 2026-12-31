@@ -2,8 +2,11 @@ pub mod hud;
 pub mod mesh;
 pub mod renderer;
 
-pub use hud::{HudBuilder, HudVertex};
-pub use mesh::{DrawBatch, GlobalUniforms, GpuMesh, InstanceBuffer, InstanceRaw};
+pub use hud::{HudBuilder, HudSnapshot, HudVertex};
+pub use mesh::{
+    DrawBatch, GlobalUniforms, GpuMesh, InstanceBuffer, InstanceRaw, MaterialParams, SkinUniforms,
+    SkinnedBatch,
+};
 pub use renderer::{RenderError, Renderer, SHADOW_MAP_SIZE};
 pub use wgpu;
 
@@ -15,8 +18,12 @@ mod tests {
     fn all_wgsl_shaders_parse_and_validate() {
         let shaders = [
             ("shadow.wgsl", include_str!("shaders/shadow.wgsl")),
+            ("shadow_alpha.wgsl", include_str!("shaders/shadow_alpha.wgsl")),
+            ("shadow_skinned.wgsl", include_str!("shaders/shadow_skinned.wgsl")),
             ("sky.wgsl", include_str!("shaders/sky.wgsl")),
+            ("terrain.wgsl", include_str!("shaders/terrain.wgsl")),
             ("pbr.wgsl", include_str!("shaders/pbr.wgsl")),
+            ("skinned_pbr.wgsl", include_str!("shaders/skinned_pbr.wgsl")),
             ("water.wgsl", include_str!("shaders/water.wgsl")),
             ("shaft.wgsl", include_str!("shaders/shaft.wgsl")),
             ("hud.wgsl", include_str!("shaders/hud.wgsl")),

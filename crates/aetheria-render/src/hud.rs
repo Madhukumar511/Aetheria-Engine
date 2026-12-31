@@ -1,5 +1,6 @@
-use aetheria_core::{InputState, LightingState};
+use aetheria_core::{InputState, LightingState, ARENA_CENTER};
 use bytemuck::{Pod, Zeroable};
+use glam::Vec2;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -26,6 +27,69 @@ impl HudVertex {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct HudSnapshot {
+    pub player_xz: Vec2,
+    pub player_yaw: f32,
+    pub cam_yaw: f32,
+    pub boss_hp: f32,     // 0..1
+    pub hero_hp: f32,     // 0..1
+    pub stamina: f32,     // 0..1
+    pub gold_found: u32,
+    pub gold_total: u32,
+    pub locked_on: bool,
+    pub sprinting: bool,
+    pub blocking: bool,
+    pub attack_flash: f32,
+    pub fps: f32,
+}
+
+/// Compact 3x5 bitmap font for razor-sharp zero-WebView HUD labels on any phone DPI.
+fn glyph_3x5(ch: char) -> [u8; 5] {
+    match ch.to_ascii_uppercase() {
+        'A' => [0b010, 0b101, 0b111, 0b101, 0b101],
+        'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
+        'C' => [0b011, 0b100, 0b100, 0b100, 0b011],
+        'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
+        'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
+        'F' => [0b111, 0b100, 0b110, 0b100, 0b100],
+        'G' => [0b011, 0b100, 0b101, 0b101, 0b011],
+        'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
+        'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
+        'J' => [0b001, 0b001, 0b001, 0b101, 0b010],
+        'K' => [0b101, 0b101, 0b110, 0b101, 0b101],
+        'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
+        'M' => [0b101, 0b111, 0b111, 0b101, 0b101],
+        'N' => [0b110, 0b101, 0b101, 0b101, 0b101],
+        'O' => [0b010, 0b101, 0b101, 0b101, 0b010],
+        'P' => [0b110, 0b101, 0b110, 0b100, 0b100],
+        'Q' => [0b010, 0b101, 0b101, 0b111, 0b011],
+        'R' => [0b110, 0b101, 0b110, 0b101, 0b101],
+        'S' => [0b011, 0b100, 0b010, 0b001, 0b110],
+        'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
+        'U' => [0b101, 0b101, 0b101, 0b101, 0b111],
+        'V' => [0b101, 0b101, 0b101, 0b101, 0b010],
+        'W' => [0b101, 0b101, 0b111, 0b111, 0b101],
+        'X' => [0b101, 0b101, 0b010, 0b101, 0b101],
+        'Y' => [0b101, 0b101, 0b010, 0b010, 0b010],
+        'Z' => [0b111, 0b001, 0b010, 0b100, 0b111],
+        '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
+        '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+        '2' => [0b111, 0b001, 0b111, 0b100, 0b111],
+        '3' => [0b111, 0b001, 0b111, 0b001, 0b111],
+        '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+        '5' => [0b111, 0b100, 0b111, 0b001, 0b111],
+        '6' => [0b111, 0b100, 0b111, 0b101, 0b111],
+        '7' => [0b111, 0b001, 0b010, 0b010, 0b010],
+        '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
+        '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
+        ':' => [0b000, 0b010, 0b000, 0b010, 0b000],
+        '/' => [0b001, 0b001, 0b010, 0b100, 0b100],
+        '-' => [0b000, 0b000, 0b111, 0b000, 0b000],
+        _ => [0; 5],
+    }
+}
+
 pub struct HudBuilder {
     pub vertices: Vec<HudVertex>,
     width: f32,
@@ -35,19 +99,16 @@ pub struct HudBuilder {
 impl HudBuilder {
     pub fn new(width: f32, height: f32) -> Self {
         Self {
-            vertices: Vec::with_capacity(96),
+            vertices: Vec::with_capacity(2048),
             width: width.max(1.0),
             height: height.max(1.0),
         }
     }
 
     fn px_to_ndc(&self, x: f32, y: f32) -> [f32; 2] {
-        let nx = (x / self.width) * 2.0 - 1.0;
-        let ny = 1.0 - (y / self.height) * 2.0;
-        [nx, ny]
+        [(x / self.width) * 2.0 - 1.0, 1.0 - (y / self.height) * 2.0]
     }
 
-    /// Push a screen-pixel rounded rect/circle/ring centered at (cx, cy).
     pub fn push_shape(
         &mut self,
         cx: f32,
@@ -64,8 +125,7 @@ impl HudBuilder {
         let p1 = self.px_to_ndc(cx + hw, cy + hh);
         let p2 = self.px_to_ndc(cx + hw, cy - hh);
         let p3 = self.px_to_ndc(cx - hw, cy - hh);
-        let aspect = w / h.max(1.0);
-        let params = [radius, ring_thickness, 0.02, aspect];
+        let params = [radius, ring_thickness, 0.025, w / h.max(1.0)];
         let v0 = HudVertex { pos: p0, uv: [0.0, 1.0], color, params };
         let v1 = HudVertex { pos: p1, uv: [1.0, 1.0], color, params };
         let v2 = HudVertex { pos: p2, uv: [1.0, 0.0], color, params };
@@ -73,90 +133,211 @@ impl HudBuilder {
         self.vertices.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
     }
 
-    pub fn push_circle(&mut self, cx: f32, cy: f32, radius_px: f32, color: [f32; 4]) {
-        self.push_shape(cx, cy, radius_px * 2.0, radius_px * 2.0, color, 0.5, 0.0);
+    pub fn push_circle(&mut self, cx: f32, cy: f32, r: f32, color: [f32; 4]) {
+        self.push_shape(cx, cy, r * 2.0, r * 2.0, color, 0.5, 0.0);
     }
 
-    pub fn push_ring(&mut self, cx: f32, cy: f32, radius_px: f32, thickness: f32, color: [f32; 4]) {
-        self.push_shape(cx, cy, radius_px * 2.0, radius_px * 2.0, color, 0.5, thickness);
+    pub fn push_ring(&mut self, cx: f32, cy: f32, r: f32, thickness: f32, color: [f32; 4]) {
+        self.push_shape(cx, cy, r * 2.0, r * 2.0, color, 0.5, thickness);
     }
 
-    /// Build sleek minimal native GPU HUD matching the touch hitboxes in `aetheria_core::InputState`.
-    pub fn build_default_hud(&mut self, input: &InputState, lighting: &LightingState, fps: f32) {
+    pub fn push_text_centered(&mut self, cx: f32, cy: f32, text: &str, px: f32, color: [f32; 4]) {
+        let count = text.chars().count() as f32;
+        let total_w = (count * 4.0 - 1.0).max(0.0) * px;
+        let start_x = cx - total_w * 0.5 + px * 0.5;
+        let start_y = cy - 2.5 * px + px * 0.5;
+        self.push_text_raw(start_x, start_y, text, px, color);
+    }
+
+    pub fn push_text_left(&mut self, left_x: f32, cy: f32, text: &str, px: f32, color: [f32; 4]) {
+        self.push_text_raw(left_x, cy - 2.5 * px + px * 0.5, text, px, color);
+    }
+
+    fn push_text_raw(&mut self, mut x: f32, y: f32, text: &str, px: f32, color: [f32; 4]) {
+        for ch in text.chars() {
+            let rows = glyph_3x5(ch);
+            for (ri, row) in rows.iter().enumerate() {
+                for ci in 0..3 {
+                    if (row >> (2 - ci)) & 1 == 1 {
+                        self.push_shape(
+                            x + ci as f32 * px,
+                            y + ri as f32 * px,
+                            px * 1.06,
+                            px * 1.06,
+                            color,
+                            0.12,
+                            0.0,
+                        );
+                    }
+                }
+            }
+            x += 4.0 * px;
+        }
+    }
+
+    /// Full Aetheria Twin Worlds native GPU HUD matching the user's pre-Godot layout.
+    pub fn build_full_hud(&mut self, input: &InputState, lighting: &LightingState, s: &HudSnapshot) {
         let w = self.width;
         let h = self.height;
+        let sc = (h / 540.0).clamp(0.78, 1.85);
 
-        // Top-right time-of-day pill button (matches InputState hit region: x > w-165, y < 86)
-        let pill_cx = w - 92.0;
-        let pill_cy = 44.0;
-        self.push_shape(pill_cx, pill_cy, 138.0, 44.0, [0.04, 0.05, 0.07, 0.55], 0.48, 0.0);
-        self.push_shape(pill_cx, pill_cy, 138.0, 44.0, [0.95, 0.80, 0.52, 0.36], 0.48, 0.06);
-        // Sun/moon indicator dot inside pill
-        let orb_col = if lighting.is_day {
-            [1.0, 0.78, 0.38, 0.95]
-        } else {
-            [0.62, 0.80, 1.0, 0.95]
-        };
-        self.push_circle(pill_cx - 44.0, pill_cy, 10.0, orb_col);
-        // 24h daylight progress bar inside pill
-        let bar_w = 68.0;
-        let frac = (lighting.hours / 24.0).clamp(0.0, 1.0);
-        self.push_shape(pill_cx + 16.0, pill_cy, bar_w, 6.0, [1.0, 1.0, 1.0, 0.16], 0.45, 0.0);
-        self.push_shape(
-            pill_cx + 16.0 - bar_w * 0.5 + (bar_w * frac) * 0.5,
-            pill_cy,
-            (bar_w * frac).max(6.0),
-            6.0,
-            orb_col,
-            0.45,
-            0.0,
+        let gold = [0.95, 0.78, 0.40, 0.94];
+        let ivory = [0.96, 0.93, 0.85, 0.94];
+        let dark_bg = [0.05, 0.06, 0.06, 0.62];
+        let btn_bg = [0.08, 0.08, 0.07, 0.58];
+        let btn_ring = [0.85, 0.76, 0.56, 0.62];
+
+        // 1. Top-left Objective Card + Boss distance + Gold counter
+        let card_w = 216.0 * sc;
+        let card_h = 62.0 * sc;
+        let card_cx = 16.0 * sc + card_w * 0.5;
+        let card_cy = 14.0 * sc + card_h * 0.5;
+        self.push_shape(card_cx, card_cy, card_w, card_h, dark_bg, 0.14, 0.0);
+        self.push_shape(card_cx, card_cy, card_w, card_h, [0.90, 0.76, 0.48, 0.25], 0.14, 0.03);
+        self.push_text_left(26.0 * sc, 27.0 * sc, "OBJECTIVE", 2.0 * sc, gold);
+        self.push_text_left(
+            26.0 * sc,
+            44.0 * sc,
+            &format!("GOLD {}/{}", s.gold_found, s.gold_total),
+            2.1 * sc,
+            ivory,
+        );
+        let boss_dist = (s.player_xz - ARENA_CENTER).length().round() as i32;
+        self.push_text_left(
+            26.0 * sc,
+            61.0 * sc,
+            &format!("BOSS {}M", boss_dist),
+            2.0 * sc,
+            [0.36, 0.92, 0.62, 0.94],
         );
 
-        // Top-left minimal FPS health bar (green >= 55, amber >= 30, coral < 30)
-        let fps_frac = (fps / 120.0).clamp(0.08, 1.0);
-        let fps_col = if fps >= 55.0 {
-            [0.32, 0.90, 0.54, 0.92]
-        } else if fps >= 30.0 {
-            [0.98, 0.76, 0.28, 0.92]
+        // FPS pill just below objective card
+        let fps_col = if s.fps >= 55.0 {
+            [0.34, 0.92, 0.54, 0.94]
+        } else if s.fps >= 30.0 {
+            [0.98, 0.78, 0.30, 0.94]
         } else {
-            [0.96, 0.36, 0.30, 0.92]
+            [0.96, 0.36, 0.30, 0.94]
         };
-        self.push_shape(72.0, 34.0, 108.0, 18.0, [0.04, 0.05, 0.07, 0.48], 0.45, 0.0);
-        self.push_shape(
-            26.0 + (92.0 * fps_frac) * 0.5,
-            34.0,
-            92.0 * fps_frac,
-            6.0,
+        self.push_shape(52.0 * sc, 94.0 * sc, 72.0 * sc, 22.0 * sc, dark_bg, 0.35, 0.0);
+        self.push_text_centered(
+            52.0 * sc,
+            94.0 * sc,
+            &format!("{} FPS", s.fps.round() as i32),
+            1.9 * sc,
             fps_col,
+        );
+
+        // 2. Top-center Compass ribbon (live heading from cam_yaw)
+        let comp_w = 186.0 * sc;
+        let comp_h = 22.0 * sc;
+        let comp_cx = w * 0.5;
+        let comp_cy = 24.0 * sc;
+        self.push_shape(comp_cx, comp_cy, comp_w, comp_h, [0.08, 0.09, 0.10, 0.44], 0.32, 0.0);
+        let dirs = [("N", 0.0_f32), ("NE", 45.0), ("E", 90.0), ("SE", 135.0), ("S", 180.0), ("SW", 225.0), ("W", 270.0), ("NW", 315.0)];
+        let heading = (-s.cam_yaw).to_degrees().rem_euclid(360.0);
+        for (lbl, deg) in dirs {
+            let mut delta = (deg - heading + 540.0).rem_euclid(360.0) - 180.0;
+            delta = delta.clamp(-180.0, 180.0);
+            if delta.abs() < 68.0 {
+                let lx = comp_cx + (delta / 68.0) * (comp_w * 0.44);
+                let col = if delta.abs() < 12.0 { gold } else { [0.92, 0.90, 0.84, 0.72] };
+                self.push_text_centered(lx, comp_cy, lbl, 1.9 * sc, col);
+            }
+        }
+
+        // 3. Top-right Minimap circle + Time-of-Day clock pill
+        let map_r = 44.0 * sc;
+        let map_cx = w - map_r - 12.0 * sc;
+        let map_cy = map_r + 12.0 * sc;
+        self.push_circle(map_cx, map_cy, map_r, [0.16, 0.25, 0.12, 0.84]);
+        // River streak on minimap
+        self.push_shape(map_cx + 12.0 * sc, map_cy, 8.0 * sc, map_r * 1.45, [0.22, 0.48, 0.62, 0.70], 0.4, 0.0);
+        // Lake dot
+        self.push_circle(map_cx - 10.0 * sc, map_cy + 18.0 * sc, 10.0 * sc, [0.20, 0.44, 0.58, 0.72]);
+        // Boss arena beacon
+        let rel_boss = (ARENA_CENTER - s.player_xz) * 0.24 * sc;
+        let bx = (map_cx + rel_boss.x).clamp(map_cx - map_r * 0.78, map_cx + map_r * 0.78);
+        let by = (map_cy + rel_boss.y).clamp(map_cy - map_r * 0.78, map_cy + map_r * 0.78);
+        self.push_circle(bx, by, 4.5 * sc, [0.98, 0.30, 0.24, 0.95]);
+        // Player dot in center
+        self.push_circle(map_cx, map_cy, 3.8 * sc, [1.0, 0.95, 0.72, 1.0]);
+        // Gold compass ring around minimap
+        self.push_ring(map_cx, map_cy, map_r, 0.055, gold);
+
+        // Time pill to the left of minimap (tap region matches InputState)
+        let hr = lighting.hours.floor() as u32;
+        let mn = ((lighting.hours.fract()) * 60.0).floor() as u32;
+        let t_cx = map_cx - map_r - 58.0 * sc;
+        let t_cy = 34.0 * sc;
+        self.push_shape(t_cx, t_cy, 106.0 * sc, 36.0 * sc, dark_bg, 0.28, 0.0);
+        self.push_text_centered(t_cx, t_cy - 6.0 * sc, &format!("{:02}:{:02}", hr, mn), 2.1 * sc, ivory);
+        self.push_text_centered(t_cx, t_cy + 8.0 * sc, lighting.phase.label(), 1.45 * sc, gold);
+
+        // 4. Bottom-center Boss/Power bar + Stamina + Health bars
+        let bar_w = 190.0 * sc;
+        let bx_c = w * 0.5;
+        // Energy / Boss bar (magenta/violet glow just like screenshot!)
+        self.push_shape(bx_c, h - 66.0 * sc, bar_w * 0.74, 8.0 * sc, [0.06, 0.04, 0.08, 0.72], 0.45, 0.0);
+        let b_fill = (bar_w * 0.74 * s.boss_hp.clamp(0.02, 1.0)).max(6.0);
+        self.push_shape(
+            bx_c - bar_w * 0.37 + b_fill * 0.5,
+            h - 66.0 * sc,
+            b_fill,
+            8.0 * sc,
+            [0.95, 0.32, 0.88, 0.96],
             0.45,
             0.0,
         );
+        self.push_text_centered(bx_c, h - 43.0 * sc, "STAMINA", 1.5 * sc, [0.95, 0.85, 0.58, 0.88]);
+        // Stamina bar (amber)
+        self.push_shape(bx_c, h - 30.0 * sc, bar_w, 6.0 * sc, [0.08, 0.07, 0.06, 0.76], 0.45, 0.0);
+        let st_fill = (bar_w * s.stamina.clamp(0.02, 1.0)).max(4.0);
+        self.push_shape(bx_c - bar_w * 0.5 + st_fill * 0.5, h - 30.0 * sc, st_fill, 6.0 * sc, [0.92, 0.66, 0.22, 0.96], 0.45, 0.0);
+        // Health bar (crimson)
+        self.push_shape(bx_c, h - 18.0 * sc, bar_w, 6.0 * sc, [0.08, 0.05, 0.05, 0.76], 0.45, 0.0);
+        let hp_fill = (bar_w * s.hero_hp.clamp(0.02, 1.0)).max(4.0);
+        self.push_shape(bx_c - bar_w * 0.5 + hp_fill * 0.5, h - 18.0 * sc, hp_fill, 6.0 * sc, [0.90, 0.24, 0.20, 0.96], 0.45, 0.0);
 
-        // Left virtual joystick (shows actively where player touches, else soft resting ring)
+        // 5. Left Virtual Joystick
         let (jcx, jcy) = if input.joy_touch_id.is_some() {
             (input.joy_center.x, input.joy_center.y)
         } else {
-            (116.0, h - 114.0)
+            (86.0 * sc, h - 86.0 * sc)
         };
-        let active_a = if input.joy_touch_id.is_some() { 0.45 } else { 0.20 };
-        self.push_circle(jcx, jcy, 62.0, [0.05, 0.06, 0.09, active_a * 0.55]);
-        self.push_ring(jcx, jcy, 62.0, 0.055, [0.95, 0.92, 0.85, active_a]);
-        let kx = jcx + input.joy_vec.x * 38.0;
-        let ky = jcy - input.joy_vec.y * 38.0;
-        self.push_circle(kx, ky, 24.0, [0.96, 0.88, 0.70, active_a + 0.28]);
+        self.push_circle(jcx, jcy, 52.0 * sc, [0.04, 0.05, 0.05, 0.28]);
+        self.push_ring(jcx, jcy, 52.0 * sc, 0.04, [0.92, 0.86, 0.72, 0.52]);
+        let kx = jcx + input.joy_vec.x * 32.0 * sc;
+        let ky = jcy - input.joy_vec.y * 32.0 * sc;
+        self.push_circle(kx, ky, 21.0 * sc, [0.46, 0.36, 0.22, 0.88]);
+        self.push_ring(kx, ky, 21.0 * sc, 0.06, gold);
 
-        // Bottom-right Jump button (matches InputState: (w-175, h-105), r=46)
-        let jx = w - 175.0;
-        let jy = h - 105.0;
-        self.push_circle(jx, jy, 36.0, [0.06, 0.08, 0.11, 0.48]);
-        self.push_ring(jx, jy, 36.0, 0.07, [0.78, 0.88, 1.0, 0.58]);
-        self.push_circle(jx, jy - 4.0, 8.0, [0.85, 0.92, 1.0, 0.82]);
+        // 6. Right Full Combat Action Cluster (matches screenshot!)
+        let btn_r = 25.0 * sc;
+        let gap = 58.0 * sc;
+        let col0 = w - 42.0 * sc;
+        let row0 = h - 46.0 * sc;
 
-        // Bottom-right Attack / Strike button (matches InputState: (w-86, h-105), r=52)
-        let ax = w - 86.0;
-        let ay = h - 105.0;
-        self.push_circle(ax, ay, 42.0, [0.22, 0.09, 0.06, 0.54]);
-        self.push_ring(ax, ay, 42.0, 0.075, [0.98, 0.68, 0.36, 0.75]);
-        self.push_circle(ax, ay, 12.0, [1.0, 0.74, 0.40, 0.85]);
+        let btns: [(&str, f32, f32, f32, bool); 9] = [
+            ("ATK", col0, row0, 32.0 * sc, s.attack_flash > 0.0),
+            ("TALK", col0 - gap * 1.15, row0, btn_r, false),
+            ("RUN", col0 - gap * 2.15, row0, btn_r, s.sprinting),
+            ("JUMP", col0, row0 - gap * 1.15, btn_r, false),
+            ("DODGE", col0 - gap * 1.05, row0 - gap * 1.15, btn_r, false),
+            ("BLOCK", col0 - gap * 2.05, row0 - gap * 1.15, btn_r, s.blocking),
+            ("HEAVY", col0 - gap * 3.05, row0 - gap * 1.15, btn_r, false),
+            ("RESET", col0, row0 - gap * 2.15, btn_r, false),
+            ("LOCK", col0 - gap * 1.05, row0 - gap * 2.15, btn_r, s.locked_on),
+        ];
+
+        for (label, bx, by, r, active) in btns {
+            let bg = if active { [0.36, 0.24, 0.08, 0.84] } else { btn_bg };
+            let ring = if active || label == "ATK" { gold } else { btn_ring };
+            let ring_t = if label == "ATK" { 0.08 } else { 0.055 };
+            self.push_circle(bx, by, r, bg);
+            self.push_ring(bx, by, r, ring_t, ring);
+            let txt_px = if label == "ATK" { 2.0 * sc } else { 1.45 * sc };
+            self.push_text_centered(bx, by, label, txt_px, if active { [1.0, 0.94, 0.72, 1.0] } else { ivory });
+        }
     }
 }

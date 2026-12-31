@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="$ROOT/android/build"
 LIB_DIR="$BUILD/lib"
+ASSETS_DIR="$BUILD/assets"
 APK_OUT="${1:-$BUILD/AetheriaEngine-arm64.apk}"
 
 ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
@@ -12,8 +13,17 @@ if [[ -z "$ANDROID_HOME" ]]; then
   exit 1
 fi
 
-BUILD_TOOLS_DIR="$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
-PLATFORM_DIR="$(find "$ANDROID_HOME/platforms" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
+if [[ -d "$ANDROID_HOME/build-tools/35.0.0" ]]; then
+  BUILD_TOOLS_DIR="$ANDROID_HOME/build-tools/35.0.0"
+else
+  BUILD_TOOLS_DIR="$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
+fi
+
+if [[ -d "$ANDROID_HOME/platforms/android-35" ]]; then
+  PLATFORM_DIR="$ANDROID_HOME/platforms/android-35"
+else
+  PLATFORM_DIR="$(find "$ANDROID_HOME/platforms" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
+fi
 ANDROID_JAR="$PLATFORM_DIR/android.jar"
 
 if [[ ! -f "$ANDROID_JAR" ]]; then
@@ -25,10 +35,10 @@ echo "==> Build tools: $BUILD_TOOLS_DIR"
 echo "==> Platform jar: $ANDROID_JAR"
 
 rm -rf "$BUILD"
-mkdir -p "$LIB_DIR"
+mkdir -p "$LIB_DIR" "$ASSETS_DIR"
 
 echo "==> Compiling Rust NativeActivity library (arm64-v8a release)..."
-cargo ndk -t arm64-v8a -p 26 -o "$LIB_DIR" build --release -p aetheria-app
+cargo ndk --target arm64-v8a --platform 26 --output-dir "$LIB_DIR" build --release -p aetheria-app --lib
 
 echo "==> Compiling Android resources with aapt2..."
 "$BUILD_TOOLS_DIR/aapt2" compile --dir "$ROOT/android/res" -o "$BUILD/compiled_res.zip"
@@ -41,8 +51,11 @@ echo "==> Linking base APK..."
   --auto-add-overlay \
   "$BUILD/compiled_res.zip"
 
-echo "==> Packaging native .so libraries..."
-(cd "$BUILD" && zip -u -r unsigned.apk lib/)
+echo "==> Staging real GLB & 2K PBR game assets (uncompressed for instant AAssetManager load)..."
+cp -R "$ROOT/game_assets/." "$ASSETS_DIR/"
+
+echo "==> Packaging native .so libraries & game assets..."
+(cd "$BUILD" && zip -u -r unsigned.apk lib/ && zip -u -0 -r unsigned.apk assets/)
 
 echo "==> Aligning APK..."
 "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$BUILD/unsigned.apk" "$BUILD/aligned.apk"

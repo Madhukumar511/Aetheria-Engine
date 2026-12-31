@@ -27,8 +27,8 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Run unit tests (SceneTree, terrain winding, upward normals, hero facing)
-        run: cargo test --workspace --exclude aetheria-app && cargo test -p aetheria-app --lib
+      - name: Run unit tests (SceneTree, terrain winding, GLBs, 10 WGSL shaders, hero facing)
+        run: cargo test --workspace
 
       - name: Setup Android SDK & NDK
         uses: android-actions/setup-android@v3
@@ -57,29 +57,22 @@ jobs:
           path: AetheriaEngine-arm64.apk
           retention-days: 30
 
-      - name: Publish GitHub Release v0.1.0-alpha
+      - name: Publish GitHub Release v0.2.0-alpha
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.1.0-alpha
-          name: "Aetheria Engine v0.1.0-alpha (Rust + wgpu Native Android)"
+          tag_name: v0.2.0-alpha
+          name: "Aetheria Engine v0.2.0-alpha (Real Assets + Rigged Wade + Native Rust/wgpu)"
           body: |
-            First native build of **Aetheria Engine** — a custom Rust + `wgpu` (Vulkan/GLES3) 3D game engine inspired by Godot 4's best architecture, with zero Gradle and zero WebView overhead.
+            Full native **Aetheria Engine** build carrying the **real Aetheria Twin Worlds assets** on a custom Rust + `wgpu` (Vulkan/GLES3) native Android engine — zero WebView, zero Gradle, zero GC pauses!
 
-            ### Highlights
-            - Pure native `arm64-v8a` `NativeActivity` APK (tiny footprint, fast launch)
-            - Verified CCW upward-facing terrain winding (unit-tested!) & `-Z` forward hero facing (unit-tested!)
-            - 2048px texel-snapped directional shadows (3×3 PCF soft filtering)
-            - Atmospheric Rayleigh/Mie sky, stars, sun/moon disk & drifting FBM clouds
-            - 3D volumetric Fresnel light shafts (golden sun by day, silver-blue moon by night)
-            - Instanced valley forest (145 pines, 55 oaks, 76 rocks, 2,600 swaying grass tufts)
-            - Fresnel reflective river & lake water with dual-octave ripples
-            - Native GPU SDF rounded multi-touch HUD (joystick, Jump, Attack, Time Cycle, FPS bar)
-
-            ### Controls
-            - **Left side drag:** Move / sprint (virtual joystick)
-            - **Right side drag:** Orbit camera
-            - **Jump / Attack circles:** Jump & forward strike pulse
-            - **Top-right pill:** Cycle 7 time-of-day moods (Golden Hour, Dusk, Night, Dawn, Morning, Midday, Afternoon)
+            ### What's Inside
+            - **Real Rigged Wade (`wade-rigged.glb`)** — 58-bone GPU skeletal skinning with `Idle`, `Walk`, and `Run` animations, aligned `-Z` forward (unit-tested!)
+            - **Real World & Characters** — Colossal Boss (`boss.glb`), Horse (`horse.glb`), Nova (`nova.glb`), 6 sculpted leafy tree species + Hero Oak (`tree-oak/pine/maple/birch/cherry/willow/hero-oak.glb`), 5 Frontier buildings (`cabin`, `barn`, `house`, `church`, `storefront`), and 6 props
+            - **Real 2K Poly Haven Terrain Splatmap** — 5-layer blended `grass`, `forest`, `dirt`, `sand`, and `cliff` textures on verified upward-wound terrain
+            - **Dense Waist-High Meadow Grass** — 5,200 instanced swaying `grass_tuft.png` alpha-cutout tufts with sunlit rim sheen
+            - **2048px Directional Shadows** — texel-snapped 3×3 PCF filtering + alpha-cutout dappled leaf shadows + rigged Wade shadows
+            - **Atmosphere & Light Shafts** — Rayleigh/Mie sky, stars, drifting clouds, 7 time-of-day moods, Fresnel water, 18 volumetric sun/moonlight shafts
+            - **Full Native GPU HUD** — Objective card (`GOLD 0/8` + Boss distance), FPS badge, live compass, circular minimap with boss beacon, `17:41 GOLDEN HOUR` clock pill, Boss/Stamina/Health bars, joystick, and 9 labeled combat buttons (`ATK`, `TALK`, `RUN`, `JUMP`, `DODGE`, `BLOCK`, `HEAVY`, `RESET`, `LOCK`)
           files: AetheriaEngine-arm64.apk
           prerelease: true
         env:

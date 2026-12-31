@@ -116,6 +116,41 @@ pub fn build_terrain_mesh(size: f32, res: u32) -> RawMesh {
     m
 }
 
+/// Terrain mesh whose vertex `color` stores `[dirt, forest, sand, cliff]` biome weights for PBR splatting.
+pub fn build_splat_terrain_mesh(size: f32, res: u32) -> RawMesh {
+    let half = size * 0.5;
+    let step = size / res as f32;
+    let mut m = RawMesh::new();
+
+    for gz in 0..=res {
+        for gx in 0..=res {
+            let x = -half + gx as f32 * step;
+            let z = -half + gz as f32 * step;
+            let y = height_at(x, z);
+            let n = normal_at(x, z);
+            let w = aetheria_core::terrain_weights_at(x, z, y, n);
+            m.vertices.push(RawVertex {
+                position: [x, y, z],
+                normal: n.to_array(),
+                uv: [x * 0.14, z * 0.14],
+                color: w,
+            });
+        }
+    }
+
+    let stride = res + 1;
+    for gz in 0..res {
+        for gx in 0..res {
+            let i00 = gz * stride + gx;
+            let i10 = i00 + 1;
+            let i01 = (gz + 1) * stride + gx;
+            let i11 = i01 + 1;
+            m.indices.extend_from_slice(&[i00, i01, i10, i10, i01, i11]);
+        }
+    }
+    m
+}
+
 pub fn build_water_plane(size: f32, res: u32, y_level: f32) -> RawMesh {
     let half = size * 0.5;
     let step = size / res as f32;
@@ -207,6 +242,33 @@ pub fn build_grass_tuft() -> RawMesh {
             [1.0, 1.0],
             [0.0, 1.0],
             [0.36, 0.38, 0.16, 1.0],
+        );
+    }
+    m
+}
+
+/// Crossed 3-plane alpha-cutout grass card tuft mapped to `grass_tuft.png` (v=1 roots, v=0 tips).
+pub fn build_grass_card_tuft() -> RawMesh {
+    let mut m = RawMesh::new();
+    for k in 0..3 {
+        let ang = k as f32 * std::f32::consts::PI / 3.0;
+        let rx = ang.cos() * 0.68;
+        let rz = ang.sin() * 0.68;
+        let p0 = Vec3::new(-rx, 0.0, -rz);
+        let p1 = Vec3::new(rx, 0.0, rz);
+        let p2 = Vec3::new(rx, 1.15, rz);
+        let p3 = Vec3::new(-rx, 1.15, -rz);
+        m.push_quad_ccw(
+            p0,
+            p1,
+            p2,
+            p3,
+            Vec3::new(0.0, 0.92, 0.0).normalize(),
+            [0.0, 1.0],
+            [1.0, 1.0],
+            [1.0, 0.0],
+            [0.0, 0.0],
+            [1.0, 1.0, 1.0, 1.0],
         );
     }
     m

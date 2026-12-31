@@ -1,12 +1,15 @@
 use aetheria_assets::{
-    build_capsule_hero, build_cone_shaft, build_grass_tuft, build_oak_tree, build_pine_tree,
-    build_rock, build_terrain_mesh, build_water_plane,
+    build_cone_shaft, build_grass_card_tuft, build_rock, build_splat_terrain_mesh,
+    build_water_plane, load_glb_bytes, load_glb_skinned, load_image_bytes,
+    normalize_and_ground_model, LoadedModel, LoadedTexture, SkinData,
 };
 use aetheria_core::{
-    height_at, normal_at, river_x, Camera3D, DayCycle, InputState, LightingState, NodeId, NodeKind,
-    SceneTree, Transform3D, ARENA_CENTER, ARENA_RADIUS, LAKE_CENTER, SPAWN_POS, WATER_Y,
+    height_at, normal_at, path_x, river_x, Camera3D, DayCycle, InputState, LightingState, NodeId,
+    NodeKind, SceneTree, Transform3D, ARENA_CENTER, ARENA_RADIUS, LAKE_CENTER, SPAWN_POS, WATER_Y,
 };
-use aetheria_render::{DrawBatch, HudBuilder, InstanceRaw, Renderer};
+use aetheria_render::{
+    wgpu, DrawBatch, HudBuilder, HudSnapshot, InstanceRaw, Renderer, SkinUniforms, SkinnedBatch,
+};
 use glam::{Mat4, Quat, Vec2, Vec3};
 use std::sync::Arc;
 use std::time::Instant;
@@ -17,6 +20,83 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 const TIME_PRESETS: [f32; 7] = [17.62, 19.6, 22.8, 6.2, 9.0, 12.6, 15.8];
+
+#[cfg(target_os = "android")]
+static ANDROID_APP: std::sync::OnceLock<android_activity::AndroidApp> = std::sync::OnceLock::new();
+
+fn read_game_asset(rel_path: &str) -> Option<Vec<u8>> {
+    #[cfg(target_os = "android")]
+    {
+        let app = ANDROID_APP.get()?;
+        let cpath = std::ffi::CString::new(rel_path).ok()?;
+        let mut asset = app.asset_manager().open(&cpath)?;
+        return asset.buffer().ok().map(|b| b.to_vec());
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let candidates = [
+            format!("game_assets/{rel_path}"),
+            format!("{}/../../game_assets/{rel_path}", env!("CARGO_MANIFEST_DIR")),
+        ];
+        for p in candidates {
+            if let Ok(bytes) = std::fs::read(&p) {
+                return Some(bytes);
+            }
+        }
+        log::warn!("Missing desktop game asset: {rel_path}");
+        None
+    }
+}
+
+fn load_tex(rel_path: &str) -> Option<LoadedTexture> {
+    let bytes = read_game_asset(rel_path)?;
+    match load_image_bytes(&bytes) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            log::warn!("Texture decode failed for {rel_path}: {e}");
+            None
+        }
+    }
+}
+
+fn load_static_glb(rel_path: &str, target_height: Option<f32>) -> Option<LoadedModel> {
+    let bytes = read_game_asset(rel_path)?;
+    match load_glb_bytes(&bytes) {
+        Ok(mut m) => {
+            if let Some(h) = target_height {
+                normalize_and_ground_model(&mut m, h);
+            }
+            Some(m)
+        }
+        Err(e) => {
+            log::warn!("GLB load failed for {rel_path}: {e}");
+            None
+        }
+    }
+}
+
+fn upload_model_batches(
+    renderer: &Renderer,
+    label: &str,
+    model: &LoadedModel,
+    instances: &[InstanceRaw],
+    cast_shadow: bool,
+) -> Vec<DrawBatch> {
+    let mut out = Vec::with_capacity(model.primitives.len());
+    for (pi, prim) in model.primitives.iter().enumerate() {
+        out.push(renderer.create_batch(
+            &format!("{label}_{pi}"),
+            &prim.mesh,
+            instances,
+            prim.albedo_texture.as_ref(),
+            prim.alpha_cutoff,
+            prim.emissive,
+            cast_shadow,
+            prim.double_sided,
+        ));
+    }
+    out
+}
 
 #[inline]
 fn hash_u32(mut x: u32) -> f32 {
@@ -36,14 +116,15 @@ pub fn yaw_for_neg_z_forward(dir: Vec3) -> f32 {
 
 struct WorldGpu {
     terrain: DrawBatch,
+    terrain_bg: wgpu::BindGroup,
     water: DrawBatch,
-    pines: DrawBatch,
-    oaks: DrawBatch,
-    grass: DrawBatch,
-    rocks: DrawBatch,
-    hero: DrawBatch,
+    batches: Vec<DrawBatch>,
+    boss_batch_range: std::ops::Range<usize>,
+    gold_batch_idx: usize,
+    hero_skinned: Vec<SkinnedBatch>,
+    hero_skin: Option<SkinData>,
     shafts: DrawBatch,
-    shaft_anchors: Vec<(Vec3, f32, f32)>, // (top_pos, length, radius)
+    shaft_anchors: Vec<(Vec3, f32, f32)>,
 }
 
 pub struct AetheriaEngineApp {
@@ -61,7 +142,22 @@ pub struct AetheriaEngineApp {
     player_pos: Vec3,
     player_vel_y: f32,
     player_yaw: f32,
+    anim_time: f32,
+    active_clip: &'static str,
+
+    hero_hp: f32,
+    stamina: f32,
+    boss_hp: f32,
+    boss_pos: Vec3,
+    gold_positions: Vec<(Vec3, bool)>,
+    gold_found: u32,
+
     attack_timer: f32,
+    dodge_timer: f32,
+    blocking: bool,
+    sprint_toggle: bool,
+    locked_on: bool,
+
     cam_yaw: f32,
     cam_pitch: f32,
     mouse_dragging: bool,
@@ -79,10 +175,30 @@ impl Default for AetheriaEngineApp {
         let mut scene = SceneTree::new();
         let spawn_y = height_at(SPAWN_POS.x, SPAWN_POS.y);
         let hero_pos = Vec3::new(SPAWN_POS.x, spawn_y, SPAWN_POS.y);
-        let hero_node = scene.spawn("Hero", NodeKind::Character, Transform3D::from_pos(hero_pos));
+        let boss_y = height_at(ARENA_CENTER.x, ARENA_CENTER.y);
+        let boss_pos = Vec3::new(ARENA_CENTER.x, boss_y, ARENA_CENTER.y);
+
+        let hero_node = scene.spawn("Wade", NodeKind::Character, Transform3D::from_pos(hero_pos));
         scene.spawn("ValleyTerrain", NodeKind::Mesh, Transform3D::IDENTITY);
         scene.spawn("RiverWater", NodeKind::Water, Transform3D::IDENTITY);
         scene.spawn("SunLight", NodeKind::DirectionalLight, Transform3D::IDENTITY);
+        scene.spawn("ColossusBoss", NodeKind::Character, Transform3D::from_pos(boss_pos));
+
+        // 8 gold nuggets tracing the scenic frontier trail toward the boss arena
+        let gold_pts = [
+            (path_x(42.0), 42.0),
+            (path_x(26.0) + 2.5, 26.0),
+            (path_x(10.0) - 3.0, 10.0),
+            (-16.0, 4.0),
+            (-36.0, -2.0),
+            (-54.0, -8.0),
+            (-70.0, -10.0),
+            (12.0, 62.0),
+        ];
+        let gold_positions = gold_pts
+            .into_iter()
+            .map(|(x, z)| (Vec3::new(x, height_at(x, z) + 0.65, z), false))
+            .collect();
 
         let now = Instant::now();
         Self {
@@ -98,9 +214,21 @@ impl Default for AetheriaEngineApp {
             player_pos: hero_pos,
             player_vel_y: 0.0,
             player_yaw: 0.0,
+            anim_time: 0.0,
+            active_clip: "idle",
+            hero_hp: 1.0,
+            stamina: 1.0,
+            boss_hp: 1.0,
+            boss_pos,
+            gold_positions,
+            gold_found: 0,
             attack_timer: 0.0,
+            dodge_timer: 0.0,
+            blocking: false,
+            sprint_toggle: false,
+            locked_on: false,
             cam_yaw: 0.0,
-            cam_pitch: 0.28,
+            cam_pitch: 0.22,
             mouse_dragging: false,
             last_mouse_pos: None,
             start_time: now,
@@ -113,12 +241,28 @@ impl Default for AetheriaEngineApp {
 }
 
 impl AetheriaEngineApp {
-    fn build_world(renderer: &Renderer) -> WorldGpu {
-        let terrain_mesh = build_terrain_mesh(280.0, 120);
+    fn build_world(&self, renderer: &Renderer) -> WorldGpu {
+        // 1. Real 5-layer Poly Haven 2K PBR terrain splatmap
+        let t_grass = load_tex("textures/grass_albedo.jpg");
+        let t_forest = load_tex("textures/forest_albedo.jpg");
+        let t_dirt = load_tex("textures/dirt_albedo.jpg");
+        let t_sand = load_tex("textures/sand_albedo.jpg");
+        let t_cliff = load_tex("textures/cliff_albedo.jpg");
+        let terrain_bg = renderer.create_terrain_bg(
+            t_grass.as_ref(),
+            t_forest.as_ref(),
+            t_dirt.as_ref(),
+            t_sand.as_ref(),
+            t_cliff.as_ref(),
+        );
+        let terrain_mesh = build_splat_terrain_mesh(280.0, 120);
         let terrain = renderer.create_batch(
             "terrain",
             &terrain_mesh,
-            &[InstanceRaw::identity(0.92, 0.0, 0.08)],
+            &[InstanceRaw::identity(0.92, 0.0, 0.05)],
+            None,
+            0.0,
+            [0.0; 3],
             false,
             false,
         );
@@ -127,173 +271,345 @@ impl AetheriaEngineApp {
         let water = renderer.create_batch(
             "water",
             &water_mesh,
-            &[InstanceRaw::identity(0.14, 0.0, 0.45)],
+            &[InstanceRaw::identity(0.12, 0.0, 0.45)],
+            None,
+            0.0,
+            [0.0; 3],
             false,
             true,
         );
 
-        // Deterministic forest scattering avoiding river, lake, arena center, and spawn clearing
-        let mut pine_inst = Vec::with_capacity(160);
-        let mut oak_inst = Vec::with_capacity(64);
-        let mut rock_inst = Vec::with_capacity(80);
-        let mut grass_inst = Vec::with_capacity(2800);
-        let mut shaft_anchors = Vec::with_capacity(18);
-
+        let mut batches: Vec<DrawBatch> = Vec::new();
         let mut seed: u32 = 0xAE7E_11A1;
         let mut next_f = || {
             seed = seed.wrapping_add(0x9E37_79B9);
             hash_u32(seed)
         };
 
-        for _ in 0..420 {
-            if pine_inst.len() >= 145 && oak_inst.len() >= 55 {
-                break;
-            }
-            let x = (next_f() - 0.5) * 235.0;
-            let z = (next_f() - 0.5) * 235.0;
-            let y = height_at(x, z);
-            if y < WATER_Y + 0.55 {
+        // 2. Real sculpted multi-species forest (all 6 leafy GLBs + hero oak!)
+        let tree_specs = [
+            ("models/tree-oak.glb", 10.5, 28, 0.14),
+            ("models/tree-pine.glb", 12.2, 42, 0.10),
+            ("models/tree-maple.glb", 9.6, 18, 0.16),
+            ("models/tree-birch.glb", 10.2, 16, 0.16),
+            ("models/tree-cherry.glb", 8.8, 10, 0.16),
+            ("models/tree-willow.glb", 9.4, 10, 0.18),
+        ];
+        let mut shaft_anchors = Vec::with_capacity(18);
+        for (path, h, target_count, sway) in tree_specs {
+            let Some(model) = load_static_glb(path, Some(h)) else {
                 continue;
-            }
-            if (x - river_x(z)).abs() < 8.5 {
-                continue;
-            }
-            if (Vec2::new(x, z) - LAKE_CENTER).length() < 34.0 {
-                continue;
-            }
-            if (Vec2::new(x, z) - SPAWN_POS).length() < 14.0 {
-                continue;
-            }
-            if (Vec2::new(x, z) - ARENA_CENTER).length() < ARENA_RADIUS + 4.0 {
-                continue;
-            }
-            let n = normal_at(x, z);
-            if n.y < 0.72 {
-                continue;
-            }
-            let yaw = next_f() * std::f32::consts::TAU;
-            let scale = 0.85 + next_f() * 0.65;
-            let m = Mat4::from_scale_rotation_translation(
-                Vec3::splat(scale),
-                Quat::from_rotation_y(yaw),
-                Vec3::new(x, y - 0.15, z),
-            );
-            let tint_v = 0.82 + next_f() * 0.34;
-            let tint = [tint_v, tint_v * (0.94 + next_f() * 0.12), tint_v * 0.88, 1.0];
-
-            if next_f() < 0.72 && pine_inst.len() < 145 {
-                pine_inst.push(InstanceRaw::from_mat(m, tint, 0.78, 0.0, 0.35, 0.16));
-                if shaft_anchors.len() < 18 && (Vec2::new(x, z) - SPAWN_POS).length() < 68.0 {
-                    shaft_anchors.push((Vec3::new(x, y + 10.5 * scale, z), 20.0, 2.8 + next_f() * 1.4));
+            };
+            let mut insts = Vec::with_capacity(target_count);
+            let mut tries = 0;
+            while insts.len() < target_count && tries < target_count * 12 {
+                tries += 1;
+                let x = (next_f() - 0.5) * 235.0;
+                let z = (next_f() - 0.5) * 235.0;
+                let y = height_at(x, z);
+                if y < WATER_Y + 0.45 {
+                    continue;
                 }
-            } else if oak_inst.len() < 55 {
-                oak_inst.push(InstanceRaw::from_mat(m, tint, 0.76, 0.0, 0.42, 0.22));
+                if (x - river_x(z)).abs() < 8.5 {
+                    continue;
+                }
+                if (Vec2::new(x, z) - LAKE_CENTER).length() < 34.0 {
+                    continue;
+                }
+                if (Vec2::new(x, z) - SPAWN_POS).length() < 11.5 {
+                    continue;
+                }
+                if (Vec2::new(x, z) - ARENA_CENTER).length() < ARENA_RADIUS + 4.0 {
+                    continue;
+                }
+                if normal_at(x, z).y < 0.72 {
+                    continue;
+                }
+                let s = 0.82 + next_f() * 0.58;
+                let m = Mat4::from_scale_rotation_translation(
+                    Vec3::splat(s),
+                    Quat::from_rotation_y(next_f() * std::f32::consts::TAU),
+                    Vec3::new(x, y - 0.18, z),
+                );
+                let v = 0.88 + next_f() * 0.24;
+                insts.push(InstanceRaw::from_mat(m, [v, v * 0.99, v * 0.95, 1.0], 0.78, 0.0, 0.42, sway));
+                if shaft_anchors.len() < 18 && (Vec2::new(x, z) - SPAWN_POS).length() < 62.0 {
+                    shaft_anchors.push((Vec3::new(x, y + h * s * 0.78, z), 21.0, 2.8 + next_f() * 1.4));
+                }
             }
+            batches.extend(upload_model_batches(renderer, path, &model, &insts, true));
         }
 
-        // Ensure hero meadow always gets dramatic golden/moonlight canopy shafts
+        // Hero Oak overlooking the spawn clearing just like the screenshot!
+        if let Some(hero_oak) = load_static_glb("models/hero-oak.glb", Some(12.5)) {
+            let hx = 10.5;
+            let hz = 34.0;
+            let m = Mat4::from_scale_rotation_translation(
+                Vec3::ONE,
+                Quat::from_rotation_y(0.6),
+                Vec3::new(hx, height_at(hx, hz) - 0.2, hz),
+            );
+            batches.extend(upload_model_batches(
+                renderer,
+                "hero_oak",
+                &hero_oak,
+                &[InstanceRaw::from_mat(m, [1.0, 1.0, 1.0, 1.0], 0.78, 0.0, 0.45, 0.12)],
+                true,
+            ));
+            shaft_anchors.push((Vec3::new(hx, height_at(hx, hz) + 10.0, hz), 22.0, 3.6));
+        }
+
         while shaft_anchors.len() < 18 {
             let i = shaft_anchors.len() as f32;
             let ang = i * 0.52;
             let r = 12.0 + (i % 4.0) * 11.0;
             let x = SPAWN_POS.x + ang.cos() * r;
-            let z = SPAWN_POS.y - 10.0 + ang.sin() * r;
+            let z = SPAWN_POS.y - 12.0 + ang.sin() * r;
             shaft_anchors.push((Vec3::new(x, height_at(x, z) + 12.0, z), 22.0, 3.2));
         }
 
-        // Rocks along slopes, riverbanks, and arena border
-        for _ in 0..160 {
-            if rock_inst.len() >= 76 {
-                break;
+        // 3. Frontier buildings around homestead & trail
+        let buildings = [
+            ("models/cabin.glb", 5.8, -14.0, 44.0, 0.45),
+            ("models/barn.glb", 8.2, -26.0, 56.0, 1.3),
+            ("models/house.glb", 6.8, -18.0, 26.0, -0.3),
+            ("models/church.glb", 11.5, -42.0, 38.0, 0.9),
+            ("models/storefront.glb", 6.6, 11.0, 46.0, -1.45),
+        ];
+        for (path, h, bx, bz, yaw) in buildings {
+            if let Some(model) = load_static_glb(path, Some(h)) {
+                let m = Mat4::from_scale_rotation_translation(
+                    Vec3::ONE,
+                    Quat::from_rotation_y(yaw),
+                    Vec3::new(bx, height_at(bx, bz) - 0.15, bz),
+                );
+                batches.extend(upload_model_batches(
+                    renderer,
+                    path,
+                    &model,
+                    &[InstanceRaw::from_mat(m, [1.0; 4], 0.80, 0.05, 0.25, 0.0)],
+                    true,
+                ));
             }
-            let x = (next_f() - 0.5) * 220.0;
-            let z = (next_f() - 0.5) * 220.0;
-            let y = height_at(x, z);
-            if y < WATER_Y - 0.4 {
-                continue;
-            }
-            if (Vec2::new(x, z) - SPAWN_POS).length() < 9.0 {
-                continue;
-            }
-            let sx = 0.6 + next_f() * 1.6;
-            let sy = 0.5 + next_f() * 1.1;
-            let sz = 0.6 + next_f() * 1.6;
-            let m = Mat4::from_scale_rotation_translation(
-                Vec3::new(sx, sy, sz),
-                Quat::from_rotation_y(next_f() * std::f32::consts::TAU),
-                Vec3::new(x, y - 0.2, z),
-            );
-            let v = 0.78 + next_f() * 0.36;
-            rock_inst.push(InstanceRaw::from_mat(m, [v, v * 0.96, v * 0.90, 1.0], 0.86, 0.05, 0.20, 0.0));
         }
 
-        // Lush swaying grass carpet concentrated around player valley + shorelines
-        for i in 0..4200 {
-            if grass_inst.len() >= 2600 {
+        // 4. Props (boulders, fences, signposts, lanterns, barrels, crates)
+        if let Some(boulder) = load_static_glb("models/prop-boulder.glb", Some(2.2)) {
+            let mut rocks = Vec::with_capacity(64);
+            for _ in 0..120 {
+                if rocks.len() >= 64 {
+                    break;
+                }
+                let x = (next_f() - 0.5) * 210.0;
+                let z = (next_f() - 0.5) * 210.0;
+                let y = height_at(x, z);
+                if y < WATER_Y - 0.3 || (Vec2::new(x, z) - SPAWN_POS).length() < 8.0 {
+                    continue;
+                }
+                let s = 0.65 + next_f() * 1.4;
+                let m = Mat4::from_scale_rotation_translation(
+                    Vec3::new(s * 1.15, s * 0.85, s),
+                    Quat::from_rotation_y(next_f() * std::f32::consts::TAU),
+                    Vec3::new(x, y - 0.25, z),
+                );
+                let v = 0.78 + next_f() * 0.3;
+                rocks.push(InstanceRaw::from_mat(m, [v, v * 0.96, v * 0.9, 1.0], 0.86, 0.04, 0.22, 0.0));
+            }
+            batches.extend(upload_model_batches(renderer, "boulder", &boulder, &rocks, true));
+        }
+
+        let prop_placements = [
+            ("models/prop-signpost.glb", 2.2, path_x(44.0) + 2.4, 44.0, -0.4),
+            ("models/prop-lantern.glb", 2.1, -11.5, 43.0, 0.0),
+            ("models/prop-barrel.glb", 1.1, -11.0, 45.2, 0.5),
+            ("models/prop-crate.glb", 1.0, -12.6, 46.5, 0.2),
+            ("models/prop-fence.glb", 1.4, -7.2, 46.0, 0.3),
+            ("models/prop-fence.glb", 1.4, -3.5, 45.0, 0.3),
+        ];
+        for (path, h, px, pz, yaw) in prop_placements {
+            if let Some(m_glb) = load_static_glb(path, Some(h)) {
+                let m = Mat4::from_scale_rotation_translation(
+                    Vec3::ONE,
+                    Quat::from_rotation_y(yaw),
+                    Vec3::new(px, height_at(px, pz) - 0.05, pz),
+                );
+                batches.extend(upload_model_batches(
+                    renderer,
+                    path,
+                    &m_glb,
+                    &[InstanceRaw::from_mat(m, [1.0; 4], 0.78, 0.08, 0.30, 0.0)],
+                    true,
+                ));
+            }
+        }
+
+        // 5. Real Horse & Nova NPC near spawn clearing
+        if let Some(horse) = load_static_glb("models/horse.glb", Some(2.15)) {
+            let hx = 4.6;
+            let hz = 47.0;
+            let m = Mat4::from_scale_rotation_translation(
+                Vec3::ONE,
+                Quat::from_rotation_y(-2.1),
+                Vec3::new(hx, height_at(hx, hz) - 0.02, hz),
+            );
+            batches.extend(upload_model_batches(
+                renderer,
+                "horse",
+                &horse,
+                &[InstanceRaw::from_mat(m, [1.0; 4], 0.68, 0.0, 0.45, 0.0)],
+                true,
+            ));
+        }
+        if let Some(nova) = load_static_glb("models/nova.glb", Some(1.72)) {
+            let nx = -5.4;
+            let nz = 45.5;
+            let m = Mat4::from_scale_rotation_translation(
+                Vec3::ONE,
+                Quat::from_rotation_y(1.1),
+                Vec3::new(nx, height_at(nx, nz), nz),
+            );
+            batches.extend(upload_model_batches(
+                renderer,
+                "nova",
+                &nova,
+                &[InstanceRaw::from_mat(m, [1.0; 4], 0.74, 0.05, 0.42, 0.0)],
+                true,
+            ));
+        }
+
+        // 6. Real Boss Golem in the Boss Arena
+        let boss_start = batches.len();
+        if let Some(boss) = load_static_glb("models/boss.glb", Some(11.5)) {
+            let m = Mat4::from_scale_rotation_translation(
+                Vec3::ONE,
+                Quat::from_rotation_y(1.2),
+                self.boss_pos,
+            );
+            batches.extend(upload_model_batches(
+                renderer,
+                "boss",
+                &boss,
+                &[InstanceRaw::from_mat(m, [1.05, 0.96, 0.92, 1.0], 0.72, 0.14, 0.55, 0.0)],
+                true,
+            ));
+        }
+        let boss_end = batches.len();
+
+        // 7. 8 Glowing Gold Nuggets along the trail (objective items!)
+        let gold_batch_idx = batches.len();
+        let gold_inst: Vec<InstanceRaw> = self
+            .gold_positions
+            .iter()
+            .map(|(p, _)| {
+                let m = Mat4::from_scale_rotation_translation(Vec3::splat(0.45), Quat::IDENTITY, *p);
+                InstanceRaw::from_mat(m, [1.0, 0.85, 0.25, 1.0], 0.25, 0.9, 0.8, 0.0)
+            })
+            .collect();
+        batches.push(renderer.create_batch(
+            "gold_nuggets",
+            &build_rock(),
+            &gold_inst,
+            None,
+            0.0,
+            [0.85, 0.58, 0.08],
+            false,
+            false,
+        ));
+
+        // 8. Dense Waist-High Textured Meadow Grass (real `grass_tuft.png` alpha cards!)
+        let grass_tex = load_tex("textures/grass_tuft.png");
+        let mut grass_inst = Vec::with_capacity(5200);
+        for i in 0..8000 {
+            if grass_inst.len() >= 5200 {
                 break;
             }
-            let (x, z) = if i < 2600 {
-                // High-density meadow around spawn & river view
+            let (x, z) = if i < 6200 {
                 let ang = next_f() * std::f32::consts::TAU;
-                let rad = next_f().sqrt() * 88.0;
-                (SPAWN_POS.x + ang.cos() * rad, SPAWN_POS.y - 12.0 + ang.sin() * rad)
+                let rad = next_f().sqrt() * 58.0;
+                (SPAWN_POS.x + ang.cos() * rad, SPAWN_POS.y - 10.0 + ang.sin() * rad)
             } else {
-                ((next_f() - 0.5) * 220.0, (next_f() - 0.5) * 220.0)
+                ((next_f() - 0.5) * 190.0, (next_f() - 0.5) * 190.0)
             };
             let y = height_at(x, z);
-            if y < WATER_Y + 0.06 {
+            if y < WATER_Y + 0.06 || normal_at(x, z).y < 0.78 {
                 continue;
             }
-            if normal_at(x, z).y < 0.78 {
-                continue;
-            }
-            let h_scale = 0.45 + next_f() * 0.68;
-            let w_scale = 0.65 + next_f() * 0.55;
+            // Slightly shorter right under the trail center so path reads clearly
+            let path_d = (x - path_x(z)).abs();
+            let h_scale = if path_d < 1.6 { 0.35 + next_f() * 0.22 } else { 0.72 + next_f() * 0.68 };
+            let w_scale = 0.78 + next_f() * 0.62;
             let m = Mat4::from_scale_rotation_translation(
                 Vec3::new(w_scale, h_scale, w_scale),
                 Quat::from_rotation_y(next_f() * std::f32::consts::TAU),
-                Vec3::new(x, y - 0.05, z),
+                Vec3::new(x, y - 0.06, z),
             );
             let warm = next_f();
-            let tint = [0.76 + warm * 0.42, 0.86 + warm * 0.22, 0.52 + warm * 0.16, 1.0];
-            grass_inst.push(InstanceRaw::from_mat(m, tint, 0.70, 0.0, 0.52, 0.42));
+            // Mix emerald meadow blades & golden-olive seed tufts just like screenshot
+            let tint = [0.76 + warm * 0.44, 0.88 + warm * 0.22, 0.58 + warm * 0.16, 1.0];
+            grass_inst.push(InstanceRaw::from_mat(m, tint, 0.72, 0.0, 0.56, 0.28));
         }
-
-        let pines = renderer.create_batch("pines", &build_pine_tree(), &pine_inst, true, false);
-        let oaks = renderer.create_batch("oaks", &build_oak_tree(), &oak_inst, true, false);
-        let rocks = renderer.create_batch("rocks", &build_rock(), &rock_inst, true, false);
-        let grass = renderer.create_batch("grass", &build_grass_tuft(), &grass_inst, false, true);
-        let hero = renderer.create_batch(
-            "hero",
-            &build_capsule_hero(),
-            &[InstanceRaw::identity(0.62, 0.08, 0.48)],
-            true,
+        batches.push(renderer.create_batch(
+            "meadow_grass",
+            &build_grass_card_tuft(),
+            &grass_inst,
+            grass_tex.as_ref(),
+            0.38,
+            [0.0; 3],
             false,
-        );
+            true,
+        ));
+
+        // 9. Real Rigged Wade (58 bones, Idle/Walk/Run GPU skinning!)
+        let mut hero_skinned = Vec::new();
+        let mut hero_skin = None;
+        if let Some(bytes) = read_game_asset("models/wade-rigged.glb") {
+            match load_glb_skinned(&bytes) {
+                Ok(wade) => {
+                    log::info!(
+                        "Loaded rigged Wade: {} bones, clips={:?}",
+                        wade.skin.joint_nodes.len(),
+                        wade.skin.clips.keys().collect::<Vec<_>>()
+                    );
+                    for (i, p) in wade.primitives.iter().enumerate() {
+                        hero_skinned.push(renderer.create_skinned_batch(&format!("wade_{i}"), p));
+                    }
+                    hero_skin = Some(wade.skin);
+                }
+                Err(e) => log::warn!("wade-rigged load failed: {e}"),
+            }
+        }
 
         let shaft_init: Vec<InstanceRaw> = shaft_anchors
             .iter()
             .map(|_| InstanceRaw::identity(1.0, 0.0, 0.0))
             .collect();
-        let shafts = renderer.create_batch("shafts", &build_cone_shaft(10), &shaft_init, false, true);
+        let shafts = renderer.create_batch(
+            "shafts",
+            &build_cone_shaft(10),
+            &shaft_init,
+            None,
+            0.0,
+            [0.0; 3],
+            false,
+            true,
+        );
 
         log::info!(
-            "Aetheria-Engine scene built: {} pines, {} oaks, {} rocks, {} grass tufts, {} light shafts",
-            pine_inst.len(),
-            oak_inst.len(),
-            rock_inst.len(),
+            "Aetheria Engine ready: {} draw batches, {} grass tufts, {} light shafts",
+            batches.len(),
             grass_inst.len(),
             shaft_anchors.len()
         );
 
         WorldGpu {
             terrain,
+            terrain_bg,
             water,
-            pines,
-            oaks,
-            grass,
-            rocks,
-            hero,
+            batches,
+            boss_batch_range: boss_start..boss_end,
+            gold_batch_idx,
+            hero_skinned,
+            hero_skin,
             shafts,
             shaft_anchors,
         }
@@ -302,32 +618,102 @@ impl AetheriaEngineApp {
     fn cycle_time_preset(&mut self) {
         self.preset_idx = (self.preset_idx + 1) % TIME_PRESETS.len();
         self.day.set_hours(TIME_PRESETS[self.preset_idx]);
-        let l = self.day.sample();
-        log::info!("Time phase -> {} ({:.2}h)", l.phase.label(), l.hours);
+    }
+
+    fn trigger_attack(&mut self, heavy: bool) {
+        if self.stamina < 0.12 {
+            return;
+        }
+        self.attack_timer = if heavy { 0.42 } else { 0.26 };
+        self.stamina = (self.stamina - if heavy { 0.24 } else { 0.10 }).max(0.0);
+        let fwd = Quat::from_rotation_y(self.player_yaw) * Vec3::NEG_Z;
+        self.player_pos += fwd * if heavy { 1.9 } else { 1.1 };
+
+        // Hit boss when within sword reach
+        if self.boss_hp > 0.0 && (self.player_pos - self.boss_pos).length() < 11.5 {
+            let dmg = if heavy { 0.16 } else { 0.07 };
+            self.boss_hp = (self.boss_hp - dmg).max(0.0);
+        }
+    }
+
+    fn reset_hero(&mut self) {
+        let y = height_at(SPAWN_POS.x, SPAWN_POS.y);
+        self.player_pos = Vec3::new(SPAWN_POS.x, y, SPAWN_POS.y);
+        self.player_vel_y = 0.0;
+        self.hero_hp = 1.0;
+        self.stamina = 1.0;
+        self.boss_hp = 1.0;
+        self.locked_on = false;
+    }
+
+    fn handle_hud_touch(&mut self, pos: Vec2, w: f32, h: f32) -> bool {
+        let sc = (h / 540.0).clamp(0.78, 1.85);
+        // Time pill next to minimap
+        let map_r = 44.0 * sc;
+        let map_cx = w - map_r - 12.0 * sc;
+        let t_cx = map_cx - map_r - 58.0 * sc;
+        let t_cy = 34.0 * sc;
+        if (pos.x - t_cx).abs() < 60.0 * sc && (pos.y - t_cy).abs() < 26.0 * sc {
+            self.cycle_time_preset();
+            return true;
+        }
+        // Right action buttons matching HudBuilder::build_full_hud
+        let btn_r = 28.0 * sc;
+        let gap = 58.0 * sc;
+        let col0 = w - 42.0 * sc;
+        let row0 = h - 46.0 * sc;
+        if (pos - Vec2::new(col0, row0)).length() < 38.0 * sc {
+            self.trigger_attack(false);
+            return true;
+        }
+        if (pos - Vec2::new(col0 - gap * 2.15, row0)).length() < btn_r {
+            self.sprint_toggle = !self.sprint_toggle;
+            return true;
+        }
+        if (pos - Vec2::new(col0, row0 - gap * 1.15)).length() < btn_r {
+            self.input.jump_pressed = true;
+            return true;
+        }
+        if (pos - Vec2::new(col0 - gap * 1.05, row0 - gap * 1.15)).length() < btn_r {
+            self.dodge_timer = 0.25;
+            return true;
+        }
+        if (pos - Vec2::new(col0 - gap * 2.05, row0 - gap * 1.15)).length() < btn_r {
+            self.blocking = !self.blocking;
+            return true;
+        }
+        if (pos - Vec2::new(col0 - gap * 3.05, row0 - gap * 1.15)).length() < btn_r {
+            self.trigger_attack(true);
+            return true;
+        }
+        if (pos - Vec2::new(col0, row0 - gap * 2.15)).length() < btn_r {
+            self.reset_hero();
+            return true;
+        }
+        if (pos - Vec2::new(col0 - gap * 1.05, row0 - gap * 2.15)).length() < btn_r {
+            self.locked_on = !self.locked_on;
+            return true;
+        }
+        if (pos - Vec2::new(col0 - gap * 1.15, row0)).length() < btn_r {
+            // Talk/Interact placeholder tap
+            return true;
+        }
+        false
     }
 
     fn update_shaft_instances(
         shafts: &mut DrawBatch,
         anchors: &[(Vec3, f32, f32)],
         lighting: &LightingState,
-        queue: &aetheria_render::wgpu::Queue,
+        queue: &wgpu::Queue,
     ) {
         let dir = lighting.light_dir.normalize();
-        // Cone mesh runs along +Y (y=0 base -> y=1 tip). Align local +Y with light_dir.
         let rot = Quat::from_rotation_arc(Vec3::Y, dir);
         let mut buf = Vec::with_capacity(anchors.len());
         for (top_pos, len, rad) in anchors {
-            // Position base on ground side so cone stretches from below up into canopy toward sun/moon
             let base = *top_pos - dir * *len;
             let model = Mat4::from_scale_rotation_translation(Vec3::new(*rad, *len, *rad), rot, base);
-            buf.push(InstanceRaw::from_mat(
-                model,
-                [1.0, 1.0, 1.0, 0.85],
-                1.0,
-                0.0,
-                0.0,
-                0.0,
-            ));
+            buf.push(InstanceRaw::from_mat(model, [1.0, 1.0, 1.0, 0.90], 1.0, 0.0, 0.0, 0.0));
         }
         shafts.instances.update(queue, &buf);
     }
@@ -337,6 +723,7 @@ impl AetheriaEngineApp {
         let dt = (now - self.last_frame).as_secs_f32().clamp(0.001, 0.05);
         self.last_frame = now;
         let elapsed = (now - self.start_time).as_secs_f32();
+        self.anim_time += dt;
 
         self.fps_accum += dt;
         self.fps_frames += 1;
@@ -346,7 +733,6 @@ impl AetheriaEngineApp {
             self.fps_frames = 0;
         }
 
-        // Smooth time scrub with Q/E
         if self.input.key_q {
             self.day.set_hours(self.day.hours - dt * 2.2);
         }
@@ -357,37 +743,55 @@ impl AetheriaEngineApp {
         self.input.update_combined();
 
         let look = self.input.consume_look();
-        self.cam_yaw -= look.x * 0.0055;
+        if self.locked_on && self.boss_hp > 0.0 {
+            let to_b = self.boss_pos - self.player_pos;
+            self.cam_yaw = yaw_for_neg_z_forward(Vec3::new(to_b.x, 0.0, to_b.z).normalize_or(Vec3::NEG_Z));
+        } else {
+            self.cam_yaw -= look.x * 0.0055;
+        }
         self.cam_pitch = (self.cam_pitch + look.y * 0.0042).clamp(-0.08, 0.92);
 
-        // Camera-relative horizontal basis matching `-Z` forward
         let cam_fwd = Vec3::new(-self.cam_yaw.sin(), 0.0, -self.cam_yaw.cos());
         let cam_right = Vec3::new(self.cam_yaw.cos(), 0.0, -self.cam_yaw.sin());
         let wish = cam_fwd * self.input.move_axis.y + cam_right * self.input.move_axis.x;
 
-        let speed = if self.input.sprint { 14.5 } else { 7.8 };
-        if wish.length_squared() > 0.001 {
+        let sprinting = (self.input.sprint || self.sprint_toggle) && wish.length_squared() > 0.05 && self.stamina > 0.04;
+        if sprinting {
+            self.stamina = (self.stamina - dt * 0.16).max(0.0);
+        } else {
+            self.stamina = (self.stamina + dt * 0.22).min(1.0);
+        }
+
+        if self.dodge_timer > 0.0 {
+            self.dodge_timer = (self.dodge_timer - dt).max(0.0);
+            let dir = if wish.length_squared() > 0.01 { wish.normalize() } else { Quat::from_rotation_y(self.player_yaw) * Vec3::NEG_Z };
+            self.player_pos += dir * 20.0 * dt;
+        }
+
+        let speed = if sprinting { 12.0 } else { 6.2 };
+        let moving = wish.length_squared() > 0.001;
+        if moving {
             let dir = wish.normalize();
             self.player_pos += dir * speed * dt;
-            // Clamp inside valley bounds
             self.player_pos.x = self.player_pos.x.clamp(-126.0, 126.0);
             self.player_pos.z = self.player_pos.z.clamp(-126.0, 126.0);
-
             let target_yaw = yaw_for_neg_z_forward(dir);
             let mut diff = (target_yaw - self.player_yaw).rem_euclid(std::f32::consts::TAU);
             if diff > std::f32::consts::PI {
                 diff -= std::f32::consts::TAU;
             }
             self.player_yaw += diff * (10.5 * dt).min(1.0);
+            self.active_clip = if sprinting { "run" } else { "walk" };
+        } else {
+            self.active_clip = "idle";
         }
 
         let ground_y = height_at(self.player_pos.x, self.player_pos.z).max(WATER_Y + 0.02);
-        if self.input.consume_jump() && (self.player_pos.y - ground_y).abs() < 0.25 {
-            self.player_vel_y = 7.6;
+        if self.input.consume_jump() && (self.player_pos.y - ground_y).abs() < 0.28 {
+            self.player_vel_y = 7.8;
         }
         if self.input.consume_attack() {
-            self.attack_timer = 0.28;
-            self.player_pos += (Quat::from_rotation_y(self.player_yaw) * Vec3::NEG_Z) * 1.4;
+            self.trigger_attack(false);
         }
         if self.attack_timer > 0.0 {
             self.attack_timer = (self.attack_timer - dt).max(0.0);
@@ -400,20 +804,28 @@ impl AetheriaEngineApp {
             self.player_vel_y = 0.0;
         }
 
-        // Update Godot-inspired SceneTree transform hierarchy
+        // Collect nearby gold nuggets
+        let mut gold_dirty = false;
+        for (gp, collected) in &mut self.gold_positions {
+            if !*collected && (*gp - self.player_pos).length() < 2.2 {
+                *collected = true;
+                self.gold_found += 1;
+                gold_dirty = true;
+            }
+        }
+
         if let Some(node) = self.scene.get_mut(self.hero_node) {
             node.transform.set_position(self.player_pos);
             node.transform.set_yaw(self.player_yaw);
         }
         self.scene.propagate_transforms();
 
-        // Orbit follow camera behind player with terrain collision clamp
-        let dist = 7.8;
-        let focus = self.player_pos + Vec3::new(0.0, 1.55, 0.0);
+        let dist = 5.4;
+        let focus = self.player_pos + Vec3::new(0.0, 1.48, 0.0);
         let cp = self.cam_pitch.cos();
         let cam_off = Vec3::new(
             self.cam_yaw.sin() * cp * dist,
-            self.cam_pitch.sin() * dist + 1.1,
+            self.cam_pitch.sin() * dist + 0.65,
             self.cam_yaw.cos() * cp * dist,
         );
         let mut cam_pos = focus + cam_off;
@@ -425,58 +837,116 @@ impl AetheriaEngineApp {
         self.camera.target = focus;
 
         let lighting = self.day.sample();
-
         let (Some(renderer), Some(world)) = (self.renderer.as_mut(), self.world.as_mut()) else {
             return;
         };
         let (w, h) = renderer.size;
         self.camera.aspect = w as f32 / h.max(1) as f32;
 
-        // Upload hero world matrix with subtle attack tilt pulse
-        let tilt = if self.attack_timer > 0.0 {
-            Quat::from_rotation_x(-0.24 * (self.attack_timer / 0.28))
+        // Animate boss breathing & face Wade
+        let boss_to_hero = self.player_pos - self.boss_pos;
+        let boss_yaw = yaw_for_neg_z_forward(Vec3::new(boss_to_hero.x, 0.0, boss_to_hero.z).normalize_or(Vec3::Z));
+        let breath = 1.0 + (elapsed * 1.4).sin() * 0.025;
+        let boss_mat = Mat4::from_scale_rotation_translation(
+            Vec3::new(1.0, breath, 1.0),
+            Quat::from_rotation_y(boss_yaw),
+            self.boss_pos,
+        );
+        let boss_tint = if self.boss_hp <= 0.0 {
+            [0.35, 0.35, 0.35, 1.0]
         } else {
-            Quat::IDENTITY
+            [1.06, 0.96, 0.92, 1.0]
         };
-        let hero_mat = Mat4::from_scale_rotation_translation(
-            Vec3::ONE,
-            Quat::from_rotation_y(self.player_yaw) * tilt,
-            self.player_pos,
-        );
-        world.hero.instances.update(
-            &renderer.queue,
-            &[InstanceRaw::from_mat(
-                hero_mat,
-                if self.attack_timer > 0.0 {
-                    [1.22, 1.04, 0.85, 1.0]
-                } else {
-                    [1.0, 1.0, 1.0, 1.0]
-                },
-                0.62,
-                0.08,
-                0.48,
-                0.0,
-            )],
-        );
+        for bi in world.boss_batch_range.clone() {
+            world.batches[bi].instances.update(
+                &renderer.queue,
+                &[InstanceRaw::from_mat(boss_mat, boss_tint, 0.72, 0.14, 0.55, 0.0)],
+            );
+        }
 
-        Self::update_shaft_instances(
-            &mut world.shafts,
-            &world.shaft_anchors,
-            &lighting,
-            &renderer.queue,
-        );
+        // Bob & spin uncollected gold nuggets
+        let _ = gold_dirty;
+        let gold_inst: Vec<InstanceRaw> = self
+            .gold_positions
+            .iter()
+            .enumerate()
+            .map(|(i, (p, taken))| {
+                let s = if *taken { 0.0 } else { 0.44 };
+                let bob = (elapsed * 2.6 + i as f32).sin() * 0.16;
+                let m = Mat4::from_scale_rotation_translation(
+                    Vec3::splat(s),
+                    Quat::from_rotation_y(elapsed * 1.8 + i as f32),
+                    Vec3::new(p.x, p.y + bob, p.z),
+                );
+                InstanceRaw::from_mat(m, [1.0, 0.88, 0.28, 1.0], 0.22, 0.92, 0.85, 0.0)
+            })
+            .collect();
+        world.batches[world.gold_batch_idx].instances.update(&renderer.queue, &gold_inst);
+
+        // GPU-skin Wade (`idle` / `walk` / `run`)
+        if let Some(skin) = &world.hero_skin {
+            let mut mats = [Mat4::IDENTITY; 64];
+            skin.compute_joint_matrices(self.active_clip, self.anim_time, &mut mats);
+            let tilt = if self.attack_timer > 0.0 {
+                Quat::from_rotation_x(-0.22 * (self.attack_timer / 0.28))
+            } else {
+                Quat::IDENTITY
+            };
+            let hero_model = Mat4::from_scale_rotation_translation(
+                Vec3::ONE,
+                Quat::from_rotation_y(self.player_yaw) * tilt,
+                self.player_pos,
+            );
+            let mut bone_arr = [Mat4::IDENTITY.to_cols_array_2d(); 64];
+            for (i, m) in mats.iter().enumerate() {
+                bone_arr[i] = m.to_cols_array_2d();
+            }
+            renderer.update_skin_uniforms(&SkinUniforms {
+                model: hero_model.to_cols_array_2d(),
+                tint: if self.attack_timer > 0.0 {
+                    [1.22, 1.05, 0.88, 1.0]
+                } else {
+                    [1.04, 1.02, 1.0, 1.0]
+                },
+                mat: [0.76, 0.0, 0.48, 0.0],
+                bones: bone_arr,
+            });
+        }
+
+        Self::update_shaft_instances(&mut world.shafts, &world.shaft_anchors, &lighting, &renderer.queue);
 
         let mut hud = HudBuilder::new(w as f32, h as f32);
-        hud.build_default_hud(&self.input, &lighting, self.fps_display);
+        hud.build_full_hud(
+            &self.input,
+            &lighting,
+            &HudSnapshot {
+                player_xz: Vec2::new(self.player_pos.x, self.player_pos.z),
+                player_yaw: self.player_yaw,
+                cam_yaw: self.cam_yaw,
+                boss_hp: self.boss_hp,
+                hero_hp: self.hero_hp,
+                stamina: self.stamina,
+                gold_found: self.gold_found,
+                gold_total: self.gold_positions.len() as u32,
+                locked_on: self.locked_on,
+                sprinting,
+                blocking: self.blocking,
+                attack_flash: self.attack_timer,
+                fps: self.fps_display,
+            },
+        );
         renderer.upload_hud(&hud.vertices);
 
-        let opaque = [&world.terrain, &world.pines, &world.oaks, &world.rocks, &world.grass, &world.hero];
+        let refs: Vec<&DrawBatch> = world.batches.iter().collect();
         if let Err(err) = renderer.render_frame(
             &self.camera,
             &lighting,
             focus,
             elapsed,
-            &opaque,
+            &world.terrain,
+            &world.terrain_bg,
+            &world.hero_skinned,
+            &refs,
             &world.water,
             &world.shafts,
         ) {
@@ -487,8 +957,7 @@ impl AetheriaEngineApp {
 
 impl ApplicationHandler for AetheriaEngineApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let attrs = Window::default_attributes()
-            .with_title("Aetheria Engine (Rust + wgpu)");
+        let attrs = Window::default_attributes().with_title("Aetheria Engine (Rust + wgpu)");
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(e) => {
@@ -504,7 +973,7 @@ impl ApplicationHandler for AetheriaEngineApp {
         } else {
             match Renderer::new(window.clone()) {
                 Ok(renderer) => {
-                    let world = Self::build_world(&renderer);
+                    let world = self.build_world(&renderer);
                     self.world = Some(world);
                     self.renderer = Some(renderer);
                 }
@@ -538,7 +1007,10 @@ impl ApplicationHandler for AetheriaEngineApp {
                         KeyCode::KeyE => self.input.key_e = pressed,
                         KeyCode::ShiftLeft | KeyCode::ShiftRight => self.input.key_shift = pressed,
                         KeyCode::Space if pressed => self.input.jump_pressed = true,
-                        KeyCode::KeyF if pressed => self.input.attack_pressed = true,
+                        KeyCode::KeyF if pressed => self.trigger_attack(false),
+                        KeyCode::KeyG if pressed => self.trigger_attack(true),
+                        KeyCode::KeyL if pressed => self.locked_on = !self.locked_on,
+                        KeyCode::KeyR if pressed => self.reset_hero(),
                         KeyCode::KeyT if pressed => self.cycle_time_preset(),
                         _ => {}
                     }
@@ -568,10 +1040,8 @@ impl ApplicationHandler for AetheriaEngineApp {
                 let pos = Vec2::new(touch.location.x as f32, touch.location.y as f32);
                 match touch.phase {
                     TouchPhase::Started => {
-                        if let aetheria_core::input::TouchAction::CycleTime =
-                            self.input.on_touch_start(touch.id, pos, sz)
-                        {
-                            self.cycle_time_preset();
+                        if !self.handle_hud_touch(pos, sz.x, sz.y) {
+                            let _ = self.input.on_touch_start(touch.id, pos, sz);
                         }
                     }
                     TouchPhase::Moved => self.input.on_touch_move(touch.id, pos),
@@ -605,12 +1075,13 @@ pub fn run_event_loop(event_loop: EventLoop<()>) {
 fn android_main(app: android_activity::AndroidApp) {
     use winit::platform::android::EventLoopBuilderExtAndroid;
 
+    let _ = ANDROID_APP.set(app.clone());
     android_logger::init_once(
         android_logger::Config::default()
             .with_max_level(log::LevelFilter::Info)
             .with_tag("AetheriaEngine"),
     );
-    log::info!("Starting Aetheria-Engine on Android (Rust + wgpu NativeActivity)!");
+    log::info!("Starting Aetheria-Engine v0.2.0-alpha on Android (Rust + wgpu NativeActivity)!");
 
     let event_loop = EventLoop::builder()
         .with_android_app(app)

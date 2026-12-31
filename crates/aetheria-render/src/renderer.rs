@@ -1,6 +1,9 @@
 use crate::hud::HudVertex;
-use crate::mesh::{raw_vertex_layout, DrawBatch, GlobalUniforms, GpuMesh, InstanceBuffer, InstanceRaw};
-use aetheria_assets::RawMesh;
+use crate::mesh::{
+    raw_vertex_layout, skinned_vertex_layout, upload_rgba_texture, DrawBatch, GlobalUniforms,
+    GpuMesh, InstanceBuffer, InstanceRaw, MaterialParams, SkinUniforms, SkinnedBatch,
+};
+use aetheria_assets::{LoadedTexture, RawMesh, SkinnedPrimitive};
 use aetheria_core::{Camera3D, LightingState, WATER_Y};
 use glam::{Mat4, Vec3};
 use std::sync::Arc;
@@ -9,7 +12,7 @@ use winit::window::Window;
 
 pub const SHADOW_MAP_SIZE: u32 = 2048;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const MAX_HUD_VERTS: usize = 512;
+const MAX_HUD_VERTS: usize = 16384;
 
 #[derive(Debug)]
 pub enum RenderError {
@@ -42,12 +45,23 @@ pub struct Renderer {
     global_buf: wgpu::Buffer,
     global_bg: wgpu::BindGroup,
     shadow_bg: wgpu::BindGroup,
+    material_bgl: wgpu::BindGroupLayout,
+    terrain_bgl: wgpu::BindGroupLayout,
+    linear_sampler: wgpu::Sampler,
+    white_tex_view: wgpu::TextureView,
+
+    skin_buf: wgpu::Buffer,
+    skin_bg: wgpu::BindGroup,
 
     shadow_pipe_solid: wgpu::RenderPipeline,
     shadow_pipe_double: wgpu::RenderPipeline,
+    shadow_alpha_pipe: wgpu::RenderPipeline,
+    shadow_skinned_pipe: wgpu::RenderPipeline,
     sky_pipe: wgpu::RenderPipeline,
+    terrain_pipe: wgpu::RenderPipeline,
     pbr_pipe_solid: wgpu::RenderPipeline,
     pbr_pipe_double: wgpu::RenderPipeline,
+    skinned_pbr_pipe: wgpu::RenderPipeline,
     water_pipe: wgpu::RenderPipeline,
     shaft_pipe: wgpu::RenderPipeline,
     hud_pipe: wgpu::RenderPipeline,
@@ -109,7 +123,6 @@ impl Renderer {
             .find(|f| f.is_srgb())
             .unwrap_or(caps.formats[0]);
 
-        // Prefer low-latency high-refresh modes (Mailbox -> Immediate -> AutoNoVsync -> Fifo)
         let present_mode = [
             wgpu::PresentMode::Mailbox,
             wgpu::PresentMode::Immediate,
@@ -159,6 +172,27 @@ impl Renderer {
             ..Default::default()
         });
 
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("linear_repeat"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let white_tex_view = upload_rgba_texture(
+            &device,
+            &queue,
+            "white_fallback",
+            &LoadedTexture {
+                width: 1,
+                height: 1,
+                rgba: vec![255, 255, 255, 255],
+            },
+        );
+
         let init_uniform = GlobalUniforms {
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
             inv_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
@@ -173,7 +207,7 @@ impl Renderer {
             shaft_color: [1.0, 0.85, 0.6, 0.25],
             params: [0.9, 0.5, 0.0, 1.0],
             sun_dir: [0.4, 0.6, 0.4, WATER_Y],
-            moon_dir: [-0.4, 0.5, -0.4, 0.0018],
+            moon_dir: [-0.4, 0.5, -0.4, 0.0020],
         };
         let global_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("global_uniforms"),
@@ -239,13 +273,125 @@ impl Renderer {
             ],
         });
 
+        let material_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("material_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let terrain_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("terrain_bgl"),
+            entries: &[
+                tex_entry(0),
+                tex_entry(1),
+                tex_entry(2),
+                tex_entry(3),
+                tex_entry(4),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let skin_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("skin_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let skin_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("skin_uniforms"),
+            contents: bytemuck::bytes_of(&SkinUniforms::default()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let skin_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("skin_bg"),
+            layout: &skin_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: skin_buf.as_entire_binding(),
+            }],
+        });
+
         let shadow_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("shadow_pipe_layout"),
             bind_group_layouts: &[&global_bgl],
             push_constant_ranges: &[],
         });
-        let lit_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("lit_pipe_layout"),
+        let shadow_alpha_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shadow_alpha_layout"),
+            bind_group_layouts: &[&global_bgl, &material_bgl],
+            push_constant_ranges: &[],
+        });
+        let shadow_skin_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shadow_skin_layout"),
+            bind_group_layouts: &[&global_bgl, &skin_bgl],
+            push_constant_ranges: &[],
+        });
+        let terrain_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("terrain_pipe_layout"),
+            bind_group_layouts: &[&global_bgl, &shadow_bgl, &terrain_bgl],
+            push_constant_ranges: &[],
+        });
+        let pbr_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pbr_pipe_layout"),
+            bind_group_layouts: &[&global_bgl, &shadow_bgl, &material_bgl],
+            push_constant_ranges: &[],
+        });
+        let skinned_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("skinned_pipe_layout"),
+            bind_group_layouts: &[&global_bgl, &shadow_bgl, &material_bgl, &skin_bgl],
+            push_constant_ranges: &[],
+        });
+        let water_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("water_pipe_layout"),
             bind_group_layouts: &[&global_bgl, &shadow_bgl],
             push_constant_ranges: &[],
         });
@@ -256,13 +402,29 @@ impl Renderer {
         });
 
         let shadow_mod = Self::load_shader(&device, "shadow", include_str!("shaders/shadow.wgsl"));
+        let shadow_alpha_mod = Self::load_shader(&device, "shadow_alpha", include_str!("shaders/shadow_alpha.wgsl"));
+        let shadow_skin_mod = Self::load_shader(&device, "shadow_skin", include_str!("shaders/shadow_skinned.wgsl"));
         let sky_mod = Self::load_shader(&device, "sky", include_str!("shaders/sky.wgsl"));
+        let terrain_mod = Self::load_shader(&device, "terrain", include_str!("shaders/terrain.wgsl"));
         let pbr_mod = Self::load_shader(&device, "pbr", include_str!("shaders/pbr.wgsl"));
+        let skinned_mod = Self::load_shader(&device, "skinned_pbr", include_str!("shaders/skinned_pbr.wgsl"));
         let water_mod = Self::load_shader(&device, "water", include_str!("shaders/water.wgsl"));
         let shaft_mod = Self::load_shader(&device, "shaft", include_str!("shaders/shaft.wgsl"));
         let hud_mod = Self::load_shader(&device, "hud", include_str!("shaders/hud.wgsl"));
 
         let vbufs = [raw_vertex_layout(), InstanceRaw::vertex_layout()];
+        let svbufs = [skinned_vertex_layout()];
+        let depth_shadow = Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: true,
+            depth_compare: wgpu::CompareFunction::Less,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState {
+                constant: 2,
+                slope_scale: 1.8,
+                clamp: 0.0,
+            },
+        });
 
         let make_shadow_pipe = |label: &str, cull: Option<wgpu::Face>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -281,17 +443,7 @@ impl Renderer {
                     cull_mode: cull,
                     ..Default::default()
                 },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::Less,
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState {
-                        constant: 2,
-                        slope_scale: 1.8,
-                        clamp: 0.0,
-                    },
-                }),
+                depth_stencil: depth_shadow.clone(),
                 multisample: wgpu::MultisampleState::default(),
                 multiview: None,
                 cache: None,
@@ -299,6 +451,55 @@ impl Renderer {
         };
         let shadow_pipe_solid = make_shadow_pipe("shadow_solid", Some(wgpu::Face::Back));
         let shadow_pipe_double = make_shadow_pipe("shadow_double", None);
+
+        let shadow_alpha_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow_alpha"),
+            layout: Some(&shadow_alpha_layout),
+            vertex: wgpu::VertexState {
+                module: &shadow_alpha_mod,
+                entry_point: Some("vs_main"),
+                buffers: &vbufs,
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shadow_alpha_mod,
+                entry_point: Some("fs_main"),
+                targets: &[],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: depth_shadow.clone(),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let shadow_skinned_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow_skinned"),
+            layout: Some(&shadow_skin_layout),
+            vertex: wgpu::VertexState {
+                module: &shadow_skin_mod,
+                entry_point: Some("vs_main"),
+                buffers: &svbufs,
+                compilation_options: Default::default(),
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: depth_shadow,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
 
         let sky_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("sky_pipe"),
@@ -332,10 +533,47 @@ impl Renderer {
             cache: None,
         });
 
+        let terrain_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("terrain_pipe"),
+            layout: Some(&terrain_pipe_layout),
+            vertex: wgpu::VertexState {
+                module: &terrain_mod,
+                entry_point: Some("vs_main"),
+                buffers: &vbufs,
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &terrain_mod,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let make_pbr_pipe = |label: &str, cull: Option<wgpu::Face>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
-                layout: Some(&lit_pipe_layout),
+                layout: Some(&pbr_pipe_layout),
                 vertex: wgpu::VertexState {
                     module: &pbr_mod,
                     entry_point: Some("vs_main"),
@@ -373,9 +611,46 @@ impl Renderer {
         let pbr_pipe_solid = make_pbr_pipe("pbr_solid", Some(wgpu::Face::Back));
         let pbr_pipe_double = make_pbr_pipe("pbr_double", None);
 
+        let skinned_pbr_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("skinned_pbr_pipe"),
+            layout: Some(&skinned_pipe_layout),
+            vertex: wgpu::VertexState {
+                module: &skinned_mod,
+                entry_point: Some("vs_main"),
+                buffers: &svbufs,
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &skinned_mod,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let water_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("water_pipe"),
-            layout: Some(&lit_pipe_layout),
+            layout: Some(&water_pipe_layout),
             vertex: wgpu::VertexState {
                 module: &water_mod,
                 entry_point: Some("vs_main"),
@@ -499,11 +774,21 @@ impl Renderer {
             global_buf,
             global_bg,
             shadow_bg,
+            material_bgl,
+            terrain_bgl,
+            linear_sampler,
+            white_tex_view,
+            skin_buf,
+            skin_bg,
             shadow_pipe_solid,
             shadow_pipe_double,
+            shadow_alpha_pipe,
+            shadow_skinned_pipe,
             sky_pipe,
+            terrain_pipe,
             pbr_pipe_solid,
             pbr_pipe_double,
+            skinned_pbr_pipe,
             water_pipe,
             shaft_pipe,
             hud_pipe,
@@ -512,7 +797,6 @@ impl Renderer {
         })
     }
 
-    /// Re-bind a recreated native window surface (essential on Android resume).
     pub fn replace_surface(&mut self, window: Arc<Window>) -> Result<(), RenderError> {
         let surface = self
             .instance
@@ -535,20 +819,128 @@ impl Renderer {
         self.depth_view = Self::create_depth_view(&self.device, width, height);
     }
 
+    pub fn create_material_bg(
+        &self,
+        label: &str,
+        albedo: Option<&LoadedTexture>,
+        alpha_cutoff: f32,
+        emissive: [f32; 3],
+    ) -> wgpu::BindGroup {
+        let view = if let Some(tex) = albedo {
+            upload_rgba_texture(&self.device, &self.queue, &format!("{label}_tex"), tex)
+        } else {
+            self.white_tex_view.clone()
+        };
+        let params = MaterialParams {
+            params: [alpha_cutoff, emissive[0], emissive[1], emissive[2]],
+        };
+        let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(&format!("{label}_matu")),
+            contents: bytemuck::bytes_of(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(&format!("{label}_mbg")),
+            layout: &self.material_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: buf.as_entire_binding(),
+                },
+            ],
+        })
+    }
+
+    pub fn create_terrain_bg(
+        &self,
+        grass: Option<&LoadedTexture>,
+        forest: Option<&LoadedTexture>,
+        dirt: Option<&LoadedTexture>,
+        sand: Option<&LoadedTexture>,
+        cliff: Option<&LoadedTexture>,
+    ) -> wgpu::BindGroup {
+        let up = |name: &str, t: Option<&LoadedTexture>| {
+            t.map(|im| upload_rgba_texture(&self.device, &self.queue, name, im))
+                .unwrap_or_else(|| self.white_tex_view.clone())
+        };
+        let v0 = up("t_grass", grass);
+        let v1 = up("t_forest", forest);
+        let v2 = up("t_dirt", dirt);
+        let v3 = up("t_sand", sand);
+        let v4 = up("t_cliff", cliff);
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("terrain_bg"),
+            layout: &self.terrain_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&v0) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&v1) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&v2) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&v3) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&v4) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.linear_sampler) },
+            ],
+        })
+    }
+
     pub fn create_batch(
         &self,
         label: &str,
         raw: &RawMesh,
         instances: &[InstanceRaw],
+        albedo: Option<&LoadedTexture>,
+        alpha_cutoff: f32,
+        emissive: [f32; 3],
         cast_shadow: bool,
         double_sided: bool,
     ) -> DrawBatch {
         DrawBatch {
             mesh: GpuMesh::from_raw(&self.device, label, raw),
             instances: InstanceBuffer::new(&self.device, &format!("{label}_inst"), instances),
+            material_bg: self.create_material_bg(label, albedo, alpha_cutoff, emissive),
+            alpha_cutoff,
             cast_shadow,
             double_sided,
         }
+    }
+
+    pub fn create_batch_with_bg(
+        &self,
+        label: &str,
+        raw: &RawMesh,
+        instances: &[InstanceRaw],
+        material_bg: wgpu::BindGroup,
+        alpha_cutoff: f32,
+        cast_shadow: bool,
+        double_sided: bool,
+    ) -> DrawBatch {
+        DrawBatch {
+            mesh: GpuMesh::from_raw(&self.device, label, raw),
+            instances: InstanceBuffer::new(&self.device, &format!("{label}_inst"), instances),
+            material_bg,
+            alpha_cutoff,
+            cast_shadow,
+            double_sided,
+        }
+    }
+
+    pub fn create_skinned_batch(&self, label: &str, prim: &SkinnedPrimitive) -> SkinnedBatch {
+        SkinnedBatch {
+            mesh: GpuMesh::from_skinned(&self.device, label, &prim.vertices, &prim.indices),
+            material_bg: self.create_material_bg(label, prim.albedo_texture.as_ref(), 0.0, [0.0; 3]),
+            double_sided: prim.double_sided,
+        }
+    }
+
+    pub fn update_skin_uniforms(&self, skin: &SkinUniforms) {
+        self.queue.write_buffer(&self.skin_buf, 0, bytemuck::bytes_of(skin));
     }
 
     pub fn upload_hud(&mut self, verts: &[HudVertex]) {
@@ -559,7 +951,6 @@ impl Renderer {
         self.hud_vert_count = n as u32;
     }
 
-    /// Compute texel-snapped orthographic light view-projection centered on the player.
     fn compute_light_vp(focus: Vec3, light_dir: Vec3) -> Mat4 {
         let extent = 86.0_f32;
         let texel_world = (extent * 2.0) / SHADOW_MAP_SIZE as f32;
@@ -581,6 +972,9 @@ impl Renderer {
         lighting: &LightingState,
         focus: Vec3,
         time_sec: f32,
+        terrain_batch: &DrawBatch,
+        terrain_bg: &wgpu::BindGroup,
+        skinned_batches: &[SkinnedBatch],
         opaque_batches: &[&DrawBatch],
         water_batch: &DrawBatch,
         shaft_batch: &DrawBatch,
@@ -606,36 +1000,11 @@ impl Renderer {
                 lighting.light_color.z,
                 lighting.light_intensity,
             ],
-            sky_top: [
-                lighting.sky_top.x,
-                lighting.sky_top.y,
-                lighting.sky_top.z,
-                lighting.day_factor,
-            ],
-            sky_horizon: [
-                lighting.sky_horizon.x,
-                lighting.sky_horizon.y,
-                lighting.sky_horizon.z,
-                lighting.golden_factor,
-            ],
-            ground_bounce: [
-                lighting.ground_bounce.x,
-                lighting.ground_bounce.y,
-                lighting.ground_bounce.z,
-                lighting.hemi_intensity,
-            ],
-            fog_color: [
-                lighting.fog_color.x,
-                lighting.fog_color.y,
-                lighting.fog_color.z,
-                lighting.fog_density,
-            ],
-            shaft_color: [
-                lighting.shaft_color.x,
-                lighting.shaft_color.y,
-                lighting.shaft_color.z,
-                lighting.shaft_opacity,
-            ],
+            sky_top: [lighting.sky_top.x, lighting.sky_top.y, lighting.sky_top.z, lighting.day_factor],
+            sky_horizon: [lighting.sky_horizon.x, lighting.sky_horizon.y, lighting.sky_horizon.z, lighting.golden_factor],
+            ground_bounce: [lighting.ground_bounce.x, lighting.ground_bounce.y, lighting.ground_bounce.z, lighting.hemi_intensity],
+            fog_color: [lighting.fog_color.x, lighting.fog_color.y, lighting.fog_color.z, lighting.fog_density],
+            shaft_color: [lighting.shaft_color.x, lighting.shaft_color.y, lighting.shaft_color.z, lighting.shaft_opacity],
             params: [lighting.exposure, lighting.sun_dir.y, lighting.moon_dir.y, 1.0],
             sun_dir: [lighting.sun_dir.x, lighting.sun_dir.y, lighting.sun_dir.z, WATER_Y],
             moon_dir: [lighting.moon_dir.x, lighting.moon_dir.y, lighting.moon_dir.z, 0.0022],
@@ -651,15 +1020,13 @@ impl Renderer {
             Err(wgpu::SurfaceError::OutOfMemory) => return Err(RenderError::OutOfMemory),
             Err(_) => return Err(RenderError::SurfaceLost),
         };
-        let color_view = output
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let color_view = output.texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame_enc") });
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("frame_enc"),
+        });
 
-        // Pass 1: 2048px Directional Shadow Depth Pass
+        // Pass 1: 2048px Directional Shadow Depth Pass (solid + alpha-cutout leaves + rigged Wade)
         {
             let mut sp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shadow_pass"),
@@ -680,19 +1047,34 @@ impl Renderer {
                 if !batch.cast_shadow || batch.instances.count == 0 {
                     continue;
                 }
-                sp.set_pipeline(if batch.double_sided {
-                    &self.shadow_pipe_double
+                if batch.alpha_cutoff > 0.001 {
+                    sp.set_pipeline(&self.shadow_alpha_pipe);
+                    sp.set_bind_group(1, &batch.material_bg, &[]);
                 } else {
-                    &self.shadow_pipe_solid
-                });
+                    sp.set_pipeline(if batch.double_sided {
+                        &self.shadow_pipe_double
+                    } else {
+                        &self.shadow_pipe_solid
+                    });
+                }
                 sp.set_vertex_buffer(0, batch.mesh.vertex_buf.slice(..));
                 sp.set_vertex_buffer(1, batch.instances.buffer.slice(..));
                 sp.set_index_buffer(batch.mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
                 sp.draw_indexed(0..batch.mesh.index_count, 0, 0..batch.instances.count);
             }
+            if !skinned_batches.is_empty() {
+                sp.set_pipeline(&self.shadow_skinned_pipe);
+                sp.set_bind_group(0, &self.global_bg, &[]);
+                sp.set_bind_group(1, &self.skin_bg, &[]);
+                for sb in skinned_batches {
+                    sp.set_vertex_buffer(0, sb.mesh.vertex_buf.slice(..));
+                    sp.set_index_buffer(sb.mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                    sp.draw_indexed(0..sb.mesh.index_count, 0, 0..1);
+                }
+            }
         }
 
-        // Pass 2: Main Frame (Sky -> Opaque PBR -> Water -> Volumetric Shafts -> Native HUD)
+        // Pass 2: Main Frame (Sky -> Textured Splat Terrain -> Textured PBR/Foliage -> Skinned Wade -> Water -> Light Shafts -> Full Native HUD)
         {
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main_pass"),
@@ -721,30 +1103,55 @@ impl Renderer {
                 occlusion_query_set: None,
             });
 
-            // Sky dome
+            // Sky
             rp.set_pipeline(&self.sky_pipe);
             rp.set_bind_group(0, &self.global_bg, &[]);
             rp.draw(0..3, 0..1);
 
-            // Opaque PBR meshes + instanced forest/grass/hero
+            // Real 5-layer Poly Haven 2K PBR terrain splatmap
+            rp.set_pipeline(&self.terrain_pipe);
+            rp.set_bind_group(0, &self.global_bg, &[]);
+            rp.set_bind_group(1, &self.shadow_bg, &[]);
+            rp.set_bind_group(2, terrain_bg, &[]);
+            rp.set_vertex_buffer(0, terrain_batch.mesh.vertex_buf.slice(..));
+            rp.set_vertex_buffer(1, terrain_batch.instances.buffer.slice(..));
+            rp.set_index_buffer(terrain_batch.mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+            rp.draw_indexed(0..terrain_batch.mesh.index_count, 0, 0..1);
+
+            // Textured PBR models, sculpted trees (alpha cutout leaves), buildings, props, grass cards
             rp.set_bind_group(0, &self.global_bg, &[]);
             rp.set_bind_group(1, &self.shadow_bg, &[]);
             for batch in opaque_batches {
                 if batch.instances.count == 0 {
                     continue;
                 }
-                rp.set_pipeline(if batch.double_sided {
+                rp.set_pipeline(if batch.double_sided || batch.alpha_cutoff > 0.001 {
                     &self.pbr_pipe_double
                 } else {
                     &self.pbr_pipe_solid
                 });
+                rp.set_bind_group(2, &batch.material_bg, &[]);
                 rp.set_vertex_buffer(0, batch.mesh.vertex_buf.slice(..));
                 rp.set_vertex_buffer(1, batch.instances.buffer.slice(..));
                 rp.set_index_buffer(batch.mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
                 rp.draw_indexed(0..batch.mesh.index_count, 0, 0..batch.instances.count);
             }
 
-            // Reflective water surface
+            // Rigged Wade (58-bone GPU skeletal skinning)
+            if !skinned_batches.is_empty() {
+                rp.set_pipeline(&self.skinned_pbr_pipe);
+                rp.set_bind_group(0, &self.global_bg, &[]);
+                rp.set_bind_group(1, &self.shadow_bg, &[]);
+                rp.set_bind_group(3, &self.skin_bg, &[]);
+                for sb in skinned_batches {
+                    rp.set_bind_group(2, &sb.material_bg, &[]);
+                    rp.set_vertex_buffer(0, sb.mesh.vertex_buf.slice(..));
+                    rp.set_index_buffer(sb.mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                    rp.draw_indexed(0..sb.mesh.index_count, 0, 0..1);
+                }
+            }
+
+            // Fresnel water
             if water_batch.instances.count > 0 {
                 rp.set_pipeline(&self.water_pipe);
                 rp.set_bind_group(0, &self.global_bg, &[]);
@@ -755,7 +1162,7 @@ impl Renderer {
                 rp.draw_indexed(0..water_batch.mesh.index_count, 0, 0..water_batch.instances.count);
             }
 
-            // Volumetric Fresnel sun/moonlight shafts (additive)
+            // Volumetric Fresnel sun/moonlight shafts
             if shaft_batch.instances.count > 0 {
                 rp.set_pipeline(&self.shaft_pipe);
                 rp.set_bind_group(0, &self.global_bg, &[]);

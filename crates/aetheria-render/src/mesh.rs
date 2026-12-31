@@ -1,4 +1,4 @@
-use aetheria_assets::{RawMesh, RawVertex};
+use aetheria_assets::{LoadedTexture, RawMesh, RawVertex, SkinnedVertex};
 use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
 use wgpu::util::DeviceExt;
@@ -20,6 +20,32 @@ pub struct GlobalUniforms {
     pub params: [f32; 4],
     pub sun_dir: [f32; 4],
     pub moon_dir: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct MaterialParams {
+    pub params: [f32; 4], // x = alpha_cutoff, yzw = emissive rgb
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct SkinUniforms {
+    pub model: [[f32; 4]; 4],
+    pub tint: [f32; 4],
+    pub mat: [f32; 4], // x=rough, y=metal, z=rim, w=unused
+    pub bones: [[[f32; 4]; 4]; 64],
+}
+
+impl Default for SkinUniforms {
+    fn default() -> Self {
+        Self {
+            model: Mat4::IDENTITY.to_cols_array_2d(),
+            tint: [1.0; 4],
+            mat: [0.76, 0.0, 0.45, 0.0],
+            bones: [Mat4::IDENTITY.to_cols_array_2d(); 64],
+        }
+    }
 }
 
 #[repr(C)]
@@ -85,6 +111,22 @@ pub fn raw_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
     }
 }
 
+pub fn skinned_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    const ATTRS: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
+        0 => Float32x3,
+        1 => Float32x3,
+        2 => Float32x2,
+        3 => Float32x4,
+        4 => Uint32x4,
+        5 => Float32x4,
+    ];
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<SkinnedVertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &ATTRS,
+    }
+}
+
 pub struct GpuMesh {
     pub vertex_buf: wgpu::Buffer,
     pub index_buf: wgpu::Buffer,
@@ -109,6 +151,68 @@ impl GpuMesh {
             index_count: raw.indices.len() as u32,
         }
     }
+
+    pub fn from_skinned(
+        device: &wgpu::Device,
+        label: &str,
+        vertices: &[SkinnedVertex],
+        indices: &[u32],
+    ) -> Self {
+        let vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(&format!("{label}_svb")),
+            contents: bytemuck::cast_slice(vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(&format!("{label}_sib")),
+            contents: bytemuck::cast_slice(indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        Self {
+            vertex_buf,
+            index_buf,
+            index_count: indices.len() as u32,
+        }
+    }
+}
+
+pub fn upload_rgba_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    tex: &LoadedTexture,
+) -> wgpu::TextureView {
+    let size = wgpu::Extent3d {
+        width: tex.width.max(1),
+        height: tex.height.max(1),
+        depth_or_array_layers: 1,
+    };
+    let gpu_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &gpu_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &tex.rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * tex.width),
+            rows_per_image: Some(tex.height),
+        },
+        size,
+    );
+    gpu_tex.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
 pub struct InstanceBuffer {
@@ -149,6 +253,14 @@ impl InstanceBuffer {
 pub struct DrawBatch {
     pub mesh: GpuMesh,
     pub instances: InstanceBuffer,
+    pub material_bg: wgpu::BindGroup,
+    pub alpha_cutoff: f32,
     pub cast_shadow: bool,
+    pub double_sided: bool,
+}
+
+pub struct SkinnedBatch {
+    pub mesh: GpuMesh,
+    pub material_bg: wgpu::BindGroup,
     pub double_sided: bool,
 }

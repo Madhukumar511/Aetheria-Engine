@@ -98,6 +98,26 @@ pub fn terrain_color_at(x: f32, z: f32, h: f32, n: Vec3) -> [f32; 4] {
     [c.x, c.y, c.z, 1.0]
 }
 
+/// Biome splat weights `[dirt, forest, sand, cliff]` (grass = 1 - sum) for PBR terrain textures.
+pub fn terrain_weights_at(x: f32, z: f32, h: f32, n: Vec3) -> [f32; 4] {
+    let slope = (1.0 - n.y.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let rock_w = smoothstep(0.18, 0.42, slope);
+
+    let rd = (x - river_x(z)).abs();
+    let ld = (Vec2::new(x, z) - LAKE_CENTER).length();
+    let shore_w = (1.0 - smoothstep(4.8, 11.5, rd))
+        .max(1.0 - smoothstep(30.0, 42.0, ld))
+        .max(1.0 - smoothstep(-0.2, 1.1, h));
+
+    let forest_n = (x * 0.032).sin() * (z * 0.028).cos() * 0.5 + 0.5;
+    let forest_w = smoothstep(0.50, 0.78, forest_n) * (1.0 - shore_w) * (1.0 - rock_w);
+
+    let path_d = (x - path_x(z)).abs();
+    let dirt_w = (1.0 - smoothstep(1.8, 4.4, path_d)) * (1.0 - rock_w) * (1.0 - shore_w);
+
+    [dirt_w, forest_w, shore_w, rock_w]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
