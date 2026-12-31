@@ -1,0 +1,805 @@
+use crate::hud::HudVertex;
+use crate::mesh::{raw_vertex_layout, DrawBatch, GlobalUniforms, GpuMesh, InstanceBuffer, InstanceRaw};
+use aetheria_assets::RawMesh;
+use aetheria_core::{Camera3D, LightingState, WATER_Y};
+use glam::{Mat4, Vec3};
+use std::sync::Arc;
+use wgpu::util::DeviceExt;
+use winit::window::Window;
+
+pub const SHADOW_MAP_SIZE: u32 = 2048;
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const MAX_HUD_VERTS: usize = 512;
+
+#[derive(Debug)]
+pub enum RenderError {
+    CreateSurface(String),
+    AdapterNotFound,
+    RequestDevice(String),
+    SurfaceLost,
+    OutOfMemory,
+}
+
+impl std::fmt::Display for RenderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for RenderError {}
+
+pub struct Renderer {
+    instance: wgpu::Instance,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub size: (u32, u32),
+
+    depth_view: wgpu::TextureView,
+    shadow_view: wgpu::TextureView,
+
+    global_buf: wgpu::Buffer,
+    global_bg: wgpu::BindGroup,
+    shadow_bg: wgpu::BindGroup,
+
+    shadow_pipe_solid: wgpu::RenderPipeline,
+    shadow_pipe_double: wgpu::RenderPipeline,
+    sky_pipe: wgpu::RenderPipeline,
+    pbr_pipe_solid: wgpu::RenderPipeline,
+    pbr_pipe_double: wgpu::RenderPipeline,
+    water_pipe: wgpu::RenderPipeline,
+    shaft_pipe: wgpu::RenderPipeline,
+    hud_pipe: wgpu::RenderPipeline,
+
+    hud_vb: wgpu::Buffer,
+    hud_vert_count: u32,
+}
+
+impl Renderer {
+    pub fn new(window: Arc<Window>) -> Result<Self, RenderError> {
+        let size = window.inner_size();
+        let width = size.width.max(1);
+        let height = size.height.max(1);
+
+        let backends = if cfg!(target_os = "android") {
+            wgpu::Backends::VULKAN | wgpu::Backends::GL
+        } else {
+            wgpu::Backends::all()
+        };
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends,
+            ..Default::default()
+        });
+
+        let surface = instance
+            .create_surface(window)
+            .map_err(|e| RenderError::CreateSurface(e.to_string()))?;
+
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+        }))
+        .ok_or(RenderError::AdapterNotFound)?;
+
+        log::info!(
+            "Aetheria-Engine GPU adapter: {:?} ({:?})",
+            adapter.get_info().name,
+            adapter.get_info().backend
+        );
+
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("aetheria_device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::downlevel_defaults()
+                    .using_resolution(adapter.limits()),
+                memory_hints: wgpu::MemoryHints::Performance,
+            },
+            None,
+        ))
+        .map_err(|e| RenderError::RequestDevice(e.to_string()))?;
+
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| f.is_srgb())
+            .unwrap_or(caps.formats[0]);
+
+        // Prefer low-latency high-refresh modes (Mailbox -> Immediate -> AutoNoVsync -> Fifo)
+        let present_mode = [
+            wgpu::PresentMode::Mailbox,
+            wgpu::PresentMode::Immediate,
+            wgpu::PresentMode::AutoNoVsync,
+            wgpu::PresentMode::Fifo,
+        ]
+        .into_iter()
+        .find(|m| caps.present_modes.contains(m))
+        .unwrap_or(wgpu::PresentMode::Fifo);
+
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width,
+            height,
+            present_mode,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &config);
+
+        let depth_view = Self::create_depth_view(&device, width, height);
+        let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shadow_map"),
+            size: wgpu::Extent3d {
+                width: SHADOW_MAP_SIZE,
+                height: SHADOW_MAP_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shadow_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+
+        let init_uniform = GlobalUniforms {
+            view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            inv_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            light_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            camera_pos: [0.0; 4],
+            light_dir: [0.0, 1.0, 0.0, 1.0],
+            light_color: [1.0; 4],
+            sky_top: [0.2, 0.4, 0.6, 1.0],
+            sky_horizon: [0.7, 0.7, 0.6, 0.5],
+            ground_bounce: [0.2, 0.18, 0.15, 0.6],
+            fog_color: [0.7, 0.7, 0.6, 0.005],
+            shaft_color: [1.0, 0.85, 0.6, 0.25],
+            params: [0.9, 0.5, 0.0, 1.0],
+            sun_dir: [0.4, 0.6, 0.4, WATER_Y],
+            moon_dir: [-0.4, 0.5, -0.4, 0.0018],
+        };
+        let global_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("global_uniforms"),
+            contents: bytemuck::bytes_of(&init_uniform),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let global_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("global_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let global_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("global_bg"),
+            layout: &global_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: global_buf.as_entire_binding(),
+            }],
+        });
+
+        let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shadow_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
+        });
+        let shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shadow_bg"),
+            layout: &shadow_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+            ],
+        });
+
+        let shadow_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shadow_pipe_layout"),
+            bind_group_layouts: &[&global_bgl],
+            push_constant_ranges: &[],
+        });
+        let lit_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("lit_pipe_layout"),
+            bind_group_layouts: &[&global_bgl, &shadow_bgl],
+            push_constant_ranges: &[],
+        });
+        let hud_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("hud_pipe_layout"),
+            bind_group_layouts: &[],
+            push_constant_ranges: &[],
+        });
+
+        let shadow_mod = Self::load_shader(&device, "shadow", include_str!("shaders/shadow.wgsl"));
+        let sky_mod = Self::load_shader(&device, "sky", include_str!("shaders/sky.wgsl"));
+        let pbr_mod = Self::load_shader(&device, "pbr", include_str!("shaders/pbr.wgsl"));
+        let water_mod = Self::load_shader(&device, "water", include_str!("shaders/water.wgsl"));
+        let shaft_mod = Self::load_shader(&device, "shaft", include_str!("shaders/shaft.wgsl"));
+        let hud_mod = Self::load_shader(&device, "hud", include_str!("shaders/hud.wgsl"));
+
+        let vbufs = [raw_vertex_layout(), InstanceRaw::vertex_layout()];
+
+        let make_shadow_pipe = |label: &str, cull: Option<wgpu::Face>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&shadow_pipe_layout),
+                vertex: wgpu::VertexState {
+                    module: &shadow_mod,
+                    entry_point: Some("vs_main"),
+                    buffers: &vbufs,
+                    compilation_options: Default::default(),
+                },
+                fragment: None,
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: cull,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Less,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState {
+                        constant: 2,
+                        slope_scale: 1.8,
+                        clamp: 0.0,
+                    },
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+        let shadow_pipe_solid = make_shadow_pipe("shadow_solid", Some(wgpu::Face::Back));
+        let shadow_pipe_double = make_shadow_pipe("shadow_double", None);
+
+        let sky_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sky_pipe"),
+            layout: Some(&shadow_pipe_layout),
+            vertex: wgpu::VertexState {
+                module: &sky_mod,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &sky_mod,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let make_pbr_pipe = |label: &str, cull: Option<wgpu::Face>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&lit_pipe_layout),
+                vertex: wgpu::VertexState {
+                    module: &pbr_mod,
+                    entry_point: Some("vs_main"),
+                    buffers: &vbufs,
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &pbr_mod,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: cull,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Less,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+        let pbr_pipe_solid = make_pbr_pipe("pbr_solid", Some(wgpu::Face::Back));
+        let pbr_pipe_double = make_pbr_pipe("pbr_double", None);
+
+        let water_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("water_pipe"),
+            layout: Some(&lit_pipe_layout),
+            vertex: wgpu::VertexState {
+                module: &water_mod,
+                entry_point: Some("vs_main"),
+                buffers: &vbufs,
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &water_mod,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let shaft_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shaft_pipe"),
+            layout: Some(&shadow_pipe_layout),
+            vertex: wgpu::VertexState {
+                module: &shaft_mod,
+                entry_point: Some("vs_main"),
+                buffers: &vbufs,
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shaft_mod,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent::OVER,
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let hud_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("hud_pipe"),
+            layout: Some(&hud_pipe_layout),
+            vertex: wgpu::VertexState {
+                module: &hud_mod,
+                entry_point: Some("vs_main"),
+                buffers: &[HudVertex::vertex_layout()],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &hud_mod,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let hud_vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hud_vb"),
+            size: (MAX_HUD_VERTS * std::mem::size_of::<HudVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        Ok(Self {
+            instance,
+            surface,
+            config,
+            device,
+            queue,
+            size: (width, height),
+            depth_view,
+            shadow_view,
+            global_buf,
+            global_bg,
+            shadow_bg,
+            shadow_pipe_solid,
+            shadow_pipe_double,
+            sky_pipe,
+            pbr_pipe_solid,
+            pbr_pipe_double,
+            water_pipe,
+            shaft_pipe,
+            hud_pipe,
+            hud_vb,
+            hud_vert_count: 0,
+        })
+    }
+
+    /// Re-bind a recreated native window surface (essential on Android resume).
+    pub fn replace_surface(&mut self, window: Arc<Window>) -> Result<(), RenderError> {
+        let surface = self
+            .instance
+            .create_surface(window.clone())
+            .map_err(|e| RenderError::CreateSurface(e.to_string()))?;
+        let size = window.inner_size();
+        self.surface = surface;
+        self.resize(size.width.max(1), size.height.max(1));
+        Ok(())
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.size = (width, height);
+        self.config.width = width;
+        self.config.height = height;
+        self.surface.configure(&self.device, &self.config);
+        self.depth_view = Self::create_depth_view(&self.device, width, height);
+    }
+
+    pub fn create_batch(
+        &self,
+        label: &str,
+        raw: &RawMesh,
+        instances: &[InstanceRaw],
+        cast_shadow: bool,
+        double_sided: bool,
+    ) -> DrawBatch {
+        DrawBatch {
+            mesh: GpuMesh::from_raw(&self.device, label, raw),
+            instances: InstanceBuffer::new(&self.device, &format!("{label}_inst"), instances),
+            cast_shadow,
+            double_sided,
+        }
+    }
+
+    pub fn upload_hud(&mut self, verts: &[HudVertex]) {
+        let n = verts.len().min(MAX_HUD_VERTS);
+        if n > 0 {
+            self.queue.write_buffer(&self.hud_vb, 0, bytemuck::cast_slice(&verts[..n]));
+        }
+        self.hud_vert_count = n as u32;
+    }
+
+    /// Compute texel-snapped orthographic light view-projection centered on the player.
+    fn compute_light_vp(focus: Vec3, light_dir: Vec3) -> Mat4 {
+        let extent = 86.0_f32;
+        let texel_world = (extent * 2.0) / SHADOW_MAP_SIZE as f32;
+        let l = light_dir.normalize();
+        let up = if l.y.abs() > 0.96 { Vec3::Z } else { Vec3::Y };
+        let light_view_raw = Mat4::look_at_rh(focus + l * 95.0, focus, up);
+        let mut focus_ls = light_view_raw.transform_point3(focus);
+        focus_ls.x = (focus_ls.x / texel_world).floor() * texel_world;
+        focus_ls.y = (focus_ls.y / texel_world).floor() * texel_world;
+        let snapped_focus = light_view_raw.inverse().transform_point3(focus_ls);
+        let light_view = Mat4::look_at_rh(snapped_focus + l * 95.0, snapped_focus, up);
+        let light_proj = Mat4::orthographic_rh(-extent, extent, -extent, extent, 1.0, 220.0);
+        light_proj * light_view
+    }
+
+    pub fn render_frame(
+        &mut self,
+        camera: &Camera3D,
+        lighting: &LightingState,
+        focus: Vec3,
+        time_sec: f32,
+        opaque_batches: &[&DrawBatch],
+        water_batch: &DrawBatch,
+        shaft_batch: &DrawBatch,
+    ) -> Result<(), RenderError> {
+        let vp = camera.view_proj();
+        let inv_vp = vp.inverse();
+        let light_vp = Self::compute_light_vp(focus, lighting.light_dir);
+
+        let globals = GlobalUniforms {
+            view_proj: vp.to_cols_array_2d(),
+            inv_view_proj: inv_vp.to_cols_array_2d(),
+            light_view_proj: light_vp.to_cols_array_2d(),
+            camera_pos: [camera.position.x, camera.position.y, camera.position.z, time_sec],
+            light_dir: [
+                lighting.light_dir.x,
+                lighting.light_dir.y,
+                lighting.light_dir.z,
+                if lighting.is_day { 1.0 } else { 0.0 },
+            ],
+            light_color: [
+                lighting.light_color.x,
+                lighting.light_color.y,
+                lighting.light_color.z,
+                lighting.light_intensity,
+            ],
+            sky_top: [
+                lighting.sky_top.x,
+                lighting.sky_top.y,
+                lighting.sky_top.z,
+                lighting.day_factor,
+            ],
+            sky_horizon: [
+                lighting.sky_horizon.x,
+                lighting.sky_horizon.y,
+                lighting.sky_horizon.z,
+                lighting.golden_factor,
+            ],
+            ground_bounce: [
+                lighting.ground_bounce.x,
+                lighting.ground_bounce.y,
+                lighting.ground_bounce.z,
+                lighting.hemi_intensity,
+            ],
+            fog_color: [
+                lighting.fog_color.x,
+                lighting.fog_color.y,
+                lighting.fog_color.z,
+                lighting.fog_density,
+            ],
+            shaft_color: [
+                lighting.shaft_color.x,
+                lighting.shaft_color.y,
+                lighting.shaft_color.z,
+                lighting.shaft_opacity,
+            ],
+            params: [lighting.exposure, lighting.sun_dir.y, lighting.moon_dir.y, 1.0],
+            sun_dir: [lighting.sun_dir.x, lighting.sun_dir.y, lighting.sun_dir.z, WATER_Y],
+            moon_dir: [lighting.moon_dir.x, lighting.moon_dir.y, lighting.moon_dir.z, 0.0022],
+        };
+        self.queue.write_buffer(&self.global_buf, 0, bytemuck::bytes_of(&globals));
+
+        let output = match self.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.resize(self.size.0, self.size.1);
+                return Err(RenderError::SurfaceLost);
+            }
+            Err(wgpu::SurfaceError::OutOfMemory) => return Err(RenderError::OutOfMemory),
+            Err(_) => return Err(RenderError::SurfaceLost),
+        };
+        let color_view = output
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame_enc") });
+
+        // Pass 1: 2048px Directional Shadow Depth Pass
+        {
+            let mut sp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shadow_pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            sp.set_bind_group(0, &self.global_bg, &[]);
+            for batch in opaque_batches {
+                if !batch.cast_shadow || batch.instances.count == 0 {
+                    continue;
+                }
+                sp.set_pipeline(if batch.double_sided {
+                    &self.shadow_pipe_double
+                } else {
+                    &self.shadow_pipe_solid
+                });
+                sp.set_vertex_buffer(0, batch.mesh.vertex_buf.slice(..));
+                sp.set_vertex_buffer(1, batch.instances.buffer.slice(..));
+                sp.set_index_buffer(batch.mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                sp.draw_indexed(0..batch.mesh.index_count, 0, 0..batch.instances.count);
+            }
+        }
+
+        // Pass 2: Main Frame (Sky -> Opaque PBR -> Water -> Volumetric Shafts -> Native HUD)
+        {
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("main_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: lighting.sky_horizon.x as f64,
+                            g: lighting.sky_horizon.y as f64,
+                            b: lighting.sky_horizon.z as f64,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+
+            // Sky dome
+            rp.set_pipeline(&self.sky_pipe);
+            rp.set_bind_group(0, &self.global_bg, &[]);
+            rp.draw(0..3, 0..1);
+
+            // Opaque PBR meshes + instanced forest/grass/hero
+            rp.set_bind_group(0, &self.global_bg, &[]);
+            rp.set_bind_group(1, &self.shadow_bg, &[]);
+            for batch in opaque_batches {
+                if batch.instances.count == 0 {
+                    continue;
+                }
+                rp.set_pipeline(if batch.double_sided {
+                    &self.pbr_pipe_double
+                } else {
+                    &self.pbr_pipe_solid
+                });
+                rp.set_vertex_buffer(0, batch.mesh.vertex_buf.slice(..));
+                rp.set_vertex_buffer(1, batch.instances.buffer.slice(..));
+                rp.set_index_buffer(batch.mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                rp.draw_indexed(0..batch.mesh.index_count, 0, 0..batch.instances.count);
+            }
+
+            // Reflective water surface
+            if water_batch.instances.count > 0 {
+                rp.set_pipeline(&self.water_pipe);
+                rp.set_bind_group(0, &self.global_bg, &[]);
+                rp.set_bind_group(1, &self.shadow_bg, &[]);
+                rp.set_vertex_buffer(0, water_batch.mesh.vertex_buf.slice(..));
+                rp.set_vertex_buffer(1, water_batch.instances.buffer.slice(..));
+                rp.set_index_buffer(water_batch.mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                rp.draw_indexed(0..water_batch.mesh.index_count, 0, 0..water_batch.instances.count);
+            }
+
+            // Volumetric Fresnel sun/moonlight shafts (additive)
+            if shaft_batch.instances.count > 0 {
+                rp.set_pipeline(&self.shaft_pipe);
+                rp.set_bind_group(0, &self.global_bg, &[]);
+                rp.set_vertex_buffer(0, shaft_batch.mesh.vertex_buf.slice(..));
+                rp.set_vertex_buffer(1, shaft_batch.instances.buffer.slice(..));
+                rp.set_index_buffer(shaft_batch.mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                rp.draw_indexed(0..shaft_batch.mesh.index_count, 0, 0..shaft_batch.instances.count);
+            }
+
+            // Zero-WebView Native GPU HUD
+            if self.hud_vert_count > 0 {
+                rp.set_pipeline(&self.hud_pipe);
+                rp.set_vertex_buffer(0, self.hud_vb.slice(..));
+                rp.draw(0..self.hud_vert_count, 0..1);
+            }
+        }
+
+        self.queue.submit(std::iter::once(encoder.finish()));
+        output.present();
+        Ok(())
+    }
+
+    fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("main_depth"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        tex.create_view(&wgpu::TextureViewDescriptor::default())
+    }
+
+    fn load_shader(device: &wgpu::Device, label: &str, src: &str) -> wgpu::ShaderModule {
+        device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(src.into()),
+        })
+    }
+}

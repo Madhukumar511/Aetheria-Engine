@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aetheria-core",
+    "crates/aetheria-assets",
+    "crates/aetheria-render",
+    "crates/aetheria-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+glam = { version = "0.29", features = ["bytemuck"] }
+bytemuck = { version = "1.21", features = ["derive"] }
+wgpu = "24.0"
+winit = { version = "0.30", features = ["android-native-activity"] }
+pollster = "0.4"
+log = "0.4"
+gltf = { version = "1.4", features = ["utils", "names"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+aetheria-core = { path = "crates/aetheria-core" }
+aetheria-assets = { path = "crates/aetheria-assets" }
+aetheria-render = { path = "crates/aetheria-render" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

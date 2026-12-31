@@ -1,0 +1,84 @@
+name: Build Aetheria Engine Android APK
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test-and-build-apk:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: ""
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain (stable + arm64 Android target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests (SceneTree, terrain winding, upward normals, hero facing)
+        run: cargo test --workspace --exclude aetheria-app && cargo test -p aetheria-app --lib
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
+
+      - name: Set NDK environment
+        run: |
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Build & sign lean native APK (zero Gradle)
+        run: |
+          chmod +x android/build-apk.sh
+          ./android/build-apk.sh "$GITHUB_WORKSPACE/AetheriaEngine-arm64.apk"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AetheriaEngine-arm64-apk
+          path: AetheriaEngine-arm64.apk
+          retention-days: 30
+
+      - name: Publish GitHub Release v0.1.0-alpha
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1.0-alpha
+          name: "Aetheria Engine v0.1.0-alpha (Rust + wgpu Native Android)"
+          body: |
+            First native build of **Aetheria Engine** — a custom Rust + `wgpu` (Vulkan/GLES3) 3D game engine inspired by Godot 4's best architecture, with zero Gradle and zero WebView overhead.
+
+            ### Highlights
+            - Pure native `arm64-v8a` `NativeActivity` APK (tiny footprint, fast launch)
+            - Verified CCW upward-facing terrain winding (unit-tested!) & `-Z` forward hero facing (unit-tested!)
+            - 2048px texel-snapped directional shadows (3×3 PCF soft filtering)
+            - Atmospheric Rayleigh/Mie sky, stars, sun/moon disk & drifting FBM clouds
+            - 3D volumetric Fresnel light shafts (golden sun by day, silver-blue moon by night)
+            - Instanced valley forest (145 pines, 55 oaks, 76 rocks, 2,600 swaying grass tufts)
+            - Fresnel reflective river & lake water with dual-octave ripples
+            - Native GPU SDF rounded multi-touch HUD (joystick, Jump, Attack, Time Cycle, FPS bar)
+
+            ### Controls
+            - **Left side drag:** Move / sprint (virtual joystick)
+            - **Right side drag:** Orbit camera
+            - **Jump / Attack circles:** Jump & forward strike pulse
+            - **Top-right pill:** Cycle 7 time-of-day moods (Golden Hour, Dusk, Night, Dawn, Morning, Midday, Afternoon)
+          files: AetheriaEngine-arm64.apk
+          prerelease: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,18 @@
+[package]
+name = "aetheria-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aetheria-core.workspace = true
+aetheria-assets.workspace = true
+wgpu.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+winit.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+naga = { version = "24.0", features = ["wgsl-in"] }

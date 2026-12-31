@@ -1,0 +1,12 @@
+[package]
+name = "aetheria-assets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aetheria-core.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+gltf.workspace = true
+image.workspace = true

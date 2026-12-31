@@ -1,0 +1,29 @@
+[package]
+name = "aetheria-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "aetheria_app"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "aetheria-desktop"
+path = "src/main.rs"
+
+[dependencies]
+aetheria-core.workspace = true
+aetheria-assets.workspace = true
+aetheria-render.workspace = true
+winit.workspace = true
+glam.workspace = true
+pollster.workspace = true
+log.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+android_logger = "0.14"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+env_logger = "0.11"

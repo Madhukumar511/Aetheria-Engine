@@ -1,0 +1,10 @@
+/target
+/android/build
+*.apk
+*.aab
+*.jks
+*.keystore
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
