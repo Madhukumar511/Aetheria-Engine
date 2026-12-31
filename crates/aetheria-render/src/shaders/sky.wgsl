@@ -104,10 +104,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     // Soft Mie scattering glow around sun (clamped to prevent whiteout)
     let sun_vis = smoothstep(-0.08, 0.08, sun_dir.y);
-    let mie = pow(sun_dot, 8.0) * (0.28 + gold_f * 0.36) * sun_vis;
-    let halo = pow(sun_dot, 64.0) * 0.55 * sun_vis;
-    let disk = smoothstep(0.9988, 0.9996, sun_dot) * 1.35 * sun_vis;
-    col += u.light_color.rgb * (mie + halo) + vec3<f32>(1.0, 0.93, 0.80) * disk;
+    let mie = pow(sun_dot, 10.0) * (0.20 + gold_f * 0.24) * sun_vis;
+    let halo = pow(sun_dot, 72.0) * 0.38 * sun_vis;
+    let disk = smoothstep(0.9989, 0.9996, sun_dot) * 1.15 * sun_vis;
+    col += u.light_color.rgb * (mie + halo) + vec3<f32>(1.0, 0.90, 0.72) * disk;
 
     // Crisp silver-blue moon disk and halo at night/dusk
     let night_vis = 1.0 - day_f;

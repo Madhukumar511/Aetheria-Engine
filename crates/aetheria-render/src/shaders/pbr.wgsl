@@ -13,6 +13,7 @@ struct GlobalUniforms {
     params: vec4<f32>,
     sun_dir: vec4<f32>,
     moon_dir: vec4<f32>,
+    crush: array<vec4<f32>, 4>,
 };
 
 struct MaterialParams {
@@ -62,15 +63,41 @@ fn vs_main(in: VsIn) -> VsOut {
     let model = mat4x4<f32>(in.m0, in.m1, in.m2, in.m3);
     var p = in.pos;
     let sway_amp = in.mat.w;
+    let h_fac = clamp(p.y * 0.45, 0.0, 1.0);
     if (sway_amp > 0.001) {
         let t = u.camera_pos.w;
         let phase = model[3].x * 0.21 + model[3].z * 0.17;
-        let h_fac = clamp(p.y * 0.35, 0.0, 1.0);
         p.x += sin(t * 1.45 + phase) * sway_amp * h_fac * u.params.w;
         p.z += cos(t * 1.18 + phase * 1.3) * sway_amp * 0.65 * h_fac * u.params.w;
     }
 
-    let wp = model * vec4<f32>(p, 1.0);
+    var wp = model * vec4<f32>(p, 1.0);
+
+    // Dynamic grass flattening & outward parting (tint.a < 0.5 marks grass cards only — trees untouched!)
+    if (in.tint.a < 0.5) {
+        let root_xz = model[3].xz;
+        var squash = 0.0;
+        var push_xz = vec2<f32>(0.0, 0.0);
+        for (var k = 0; k < 4; k++) {
+            let cz = u.crush[k];
+            if (cz.w > 0.05) {
+                let diff = root_xz - cz.xz;
+                let dist = length(diff);
+                let f = 1.0 - smoothstep(cz.w * 0.25, cz.w * 1.15, dist);
+                squash = max(squash, f);
+                if (dist > 0.001) {
+                    push_xz += (diff / dist) * f * 0.72 * h_fac;
+                }
+            }
+        }
+        if (squash > 0.001) {
+            let base_y = model[3].y;
+            wp.y = mix(wp.y, base_y + 0.02, clamp(squash * 0.96, 0.0, 0.96));
+            wp.x += push_xz.x;
+            wp.z += push_xz.y;
+        }
+    }
+
     let norm_mat = mat3x3<f32>(model[0].xyz, model[1].xyz, model[2].xyz);
     let wn = normalize(norm_mat * in.normal);
 

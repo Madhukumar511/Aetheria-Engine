@@ -20,6 +20,7 @@ pub struct GlobalUniforms {
     pub params: [f32; 4],
     pub sun_dir: [f32; 4],
     pub moon_dir: [f32; 4],
+    pub crush: [[f32; 4]; 4], // xyz = world pos, w = radius (grass-flattening zones for cars/actors)
 }
 
 #[repr(C)]
@@ -176,42 +177,94 @@ impl GpuMesh {
     }
 }
 
+fn downsample_rgba_2x(src: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
+    let nw = (w / 2).max(1);
+    let nh = (h / 2).max(1);
+    let mut dst = vec![0u8; (nw * nh * 4) as usize];
+    for y in 0..nh {
+        for x in 0..nw {
+            let x0 = (x * 2).min(w - 1);
+            let x1 = (x * 2 + 1).min(w - 1);
+            let y0 = (y * 2).min(h - 1);
+            let y1 = (y * 2 + 1).min(h - 1);
+            let idx = |px: u32, py: u32| ((py * w + px) * 4) as usize;
+            let p00 = idx(x0, y0);
+            let p10 = idx(x1, y0);
+            let p01 = idx(x0, y1);
+            let p11 = idx(x1, y1);
+            let out = ((y * nw + x) * 4) as usize;
+            for c in 0..4 {
+                let sum = src[p00 + c] as u32
+                    + src[p10 + c] as u32
+                    + src[p01 + c] as u32
+                    + src[p11 + c] as u32;
+                dst[out + c] = (sum / 4) as u8;
+            }
+        }
+    }
+    (dst, nw, nh)
+}
+
 pub fn upload_rgba_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     label: &str,
     tex: &LoadedTexture,
 ) -> wgpu::TextureView {
+    let base_w = tex.width.max(1);
+    let base_h = tex.height.max(1);
+    let mip_count = base_w.max(base_h).ilog2() + 1;
     let size = wgpu::Extent3d {
-        width: tex.width.max(1),
-        height: tex.height.max(1),
+        width: base_w,
+        height: base_h,
         depth_or_array_layers: 1,
     };
     let gpu_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size,
-        mip_level_count: 1,
+        mip_level_count: mip_count,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8UnormSrgb,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &gpu_tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        &tex.rgba,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(4 * tex.width),
-            rows_per_image: Some(tex.height),
-        },
-        size,
-    );
+
+    let mut cur_w = base_w;
+    let mut cur_h = base_h;
+    let mut cur_data = if base_w == tex.width && base_h == tex.height {
+        None
+    } else {
+        Some(vec![255u8; (base_w * base_h * 4) as usize])
+    };
+    for level in 0..mip_count {
+        let bytes = cur_data.as_deref().unwrap_or(&tex.rgba);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &gpu_tex,
+                mip_level: level,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * cur_w),
+                rows_per_image: Some(cur_h),
+            },
+            wgpu::Extent3d {
+                width: cur_w,
+                height: cur_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        if level + 1 < mip_count {
+            let (next, nw, nh) = downsample_rgba_2x(bytes, cur_w, cur_h);
+            cur_data = Some(next);
+            cur_w = nw;
+            cur_h = nh;
+        }
+    }
     gpu_tex.create_view(&wgpu::TextureViewDescriptor::default())
 }
 

@@ -41,6 +41,7 @@ dependencies = [
  "android_logger",
  "env_logger",
  "glam",
+ "image",
  "log",
  "pollster",
  "winit",

@@ -181,11 +181,11 @@ impl HudBuilder {
         let h = self.height;
         let sc = (h / 540.0).clamp(0.78, 1.85);
 
-        let gold = [0.95, 0.78, 0.40, 0.94];
-        let ivory = [0.96, 0.93, 0.85, 0.94];
-        let dark_bg = [0.05, 0.06, 0.06, 0.62];
-        let btn_bg = [0.08, 0.08, 0.07, 0.58];
-        let btn_ring = [0.85, 0.76, 0.56, 0.62];
+        let gold = [0.95, 0.78, 0.40, 0.96];
+        let ivory = [0.98, 0.95, 0.88, 0.98];
+        let dark_bg = [0.03, 0.04, 0.05, 0.80];
+        let btn_bg = [0.05, 0.06, 0.06, 0.76];
+        let btn_ring = [0.88, 0.78, 0.56, 0.74];
 
         // 1. Top-left Objective Card + Boss distance + Gold counter
         let card_w = 216.0 * sc;
@@ -266,8 +266,8 @@ impl HudBuilder {
         self.push_ring(map_cx, map_cy, map_r, 0.055, gold);
 
         // Time pill to the left of minimap (tap region matches InputState)
-        let hr = lighting.hours.floor() as u32;
-        let mn = ((lighting.hours.fract()) * 60.0).floor() as u32;
+        let hr = lighting.hours.floor() as u32 % 24;
+        let mn = ((lighting.hours.fract()) * 60.0).round().min(59.0) as u32;
         let t_cx = map_cx - map_r - 58.0 * sc;
         let t_cy = 34.0 * sc;
         self.push_shape(t_cx, t_cy, 106.0 * sc, 36.0 * sc, dark_bg, 0.28, 0.0);
@@ -318,10 +318,9 @@ impl HudBuilder {
         let col0 = w - 42.0 * sc;
         let row0 = h - 46.0 * sc;
 
-        let btns: [(&str, f32, f32, f32, bool); 9] = [
+        let btns: [(&str, f32, f32, f32, bool); 8] = [
             ("ATK", col0, row0, 32.0 * sc, s.attack_flash > 0.0),
-            ("TALK", col0 - gap * 1.15, row0, btn_r, false),
-            ("RUN", col0 - gap * 2.15, row0, btn_r, s.sprinting),
+            ("RUN", col0 - gap * 1.15, row0, btn_r, s.sprinting),
             ("JUMP", col0, row0 - gap * 1.15, btn_r, false),
             ("DODGE", col0 - gap * 1.05, row0 - gap * 1.15, btn_r, false),
             ("BLOCK", col0 - gap * 2.05, row0 - gap * 1.15, btn_r, s.blocking),

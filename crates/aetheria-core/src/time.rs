@@ -60,8 +60,8 @@ pub struct DayCycle {
 impl Default for DayCycle {
     fn default() -> Self {
         Self {
-            hours: 17.62, // 17:37 Golden Hour
-            auto_speed: 0.0,
+            hours: 17.6833, // 17:41 Golden Hour matching reference screenshot
+            auto_speed: 1.0 / 60.0, // 1 in-game minute per real second
         }
     }
 }
@@ -130,26 +130,26 @@ impl DayCycle {
         };
 
         let sky_top = Vec3::new(0.05, 0.09, 0.17)
-            .lerp(Vec3::new(0.28, 0.46, 0.64), day_f)
-            .lerp(Vec3::new(0.36, 0.40, 0.42), dusk * 0.62)
-            .lerp(Vec3::new(0.32, 0.28, 0.40), twi * 0.62);
+            .lerp(Vec3::new(0.22, 0.38, 0.56), day_f)
+            .lerp(Vec3::new(0.28, 0.34, 0.42), dusk * 0.62)
+            .lerp(Vec3::new(0.26, 0.24, 0.38), twi * 0.62);
 
         let sky_horizon = Vec3::new(0.08, 0.14, 0.23)
-            .lerp(Vec3::new(0.68, 0.74, 0.73), day_f)
-            .lerp(Vec3::new(0.84, 0.69, 0.50), dusk * 0.74)
-            .lerp(Vec3::new(0.84, 0.62, 0.56), dawn * 0.70)
-            .lerp(Vec3::new(0.42, 0.33, 0.42), twi * 0.64);
+            .lerp(Vec3::new(0.56, 0.62, 0.64), day_f)
+            .lerp(Vec3::new(0.76, 0.58, 0.38), dusk * 0.74)
+            .lerp(Vec3::new(0.78, 0.56, 0.48), dawn * 0.70)
+            .lerp(Vec3::new(0.38, 0.30, 0.40), twi * 0.64);
 
-        let ground_bounce = Vec3::new(0.08, 0.10, 0.13).lerp(Vec3::new(0.28, 0.23, 0.16), day_f);
-        let fog_density = (0.0085 * (1.0 - day_f) + 0.0036 * day_f).max(0.0036) + gold * 0.0038;
-        let hemi_intensity = 0.34 + 0.42 * day_f;
+        let ground_bounce = Vec3::new(0.08, 0.10, 0.13).lerp(Vec3::new(0.24, 0.19, 0.12), day_f);
+        let fog_density = (0.0080 * (1.0 - day_f) + 0.0034 * day_f).max(0.0034) + gold * 0.0034;
+        let hemi_intensity = 0.32 + 0.36 * day_f;
         let shaft_color = if is_day {
             light_color
         } else {
             Vec3::new(0.58, 0.78, 1.0)
         };
-        let shaft_opacity = if is_day { 0.18 + gold * 0.18 } else { 0.20 };
-        let exposure = (0.86 + (1.0 - day_f) * 0.12 + gold * 0.04).clamp(0.75, 1.05);
+        let shaft_opacity = if is_day { 0.16 + gold * 0.16 } else { 0.18 };
+        let exposure = (0.76 + (1.0 - day_f) * 0.10 + gold * 0.04).clamp(0.70, 0.94);
 
         LightingState {
             hours: h,

@@ -371,6 +371,26 @@ pub fn normalize_and_ground_model(model: &mut LoadedModel, target_height: f32) {
     }
 }
 
+/// Returns `(half_x, half_z)` horizontal bounding extents of a normalized/grounded model.
+pub fn model_xz_half_extents(model: &LoadedModel) -> (f32, f32) {
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_z = f32::INFINITY;
+    let mut max_z = f32::NEG_INFINITY;
+    for prim in &model.primitives {
+        for v in &prim.mesh.vertices {
+            min_x = min_x.min(v.position[0]);
+            max_x = max_x.max(v.position[0]);
+            min_z = min_z.min(v.position[2]);
+            max_z = max_z.max(v.position[2]);
+        }
+    }
+    if !min_x.is_finite() || !min_z.is_finite() {
+        return (0.5, 0.5);
+    }
+    (((max_x - min_x) * 0.5).max(0.25), ((max_z - min_z) * 0.5).max(0.25))
+}
+
 /// Load a rigged glTF 2.0 / GLB character with bones, inverse bind matrices, and animation clips.
 pub fn load_glb_skinned(bytes: &[u8]) -> Result<LoadedSkinnedModel, String> {
     let gltf = Gltf::from_slice(bytes).map_err(|e| format!("glTF parse error: {e}"))?;

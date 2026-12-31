@@ -59,8 +59,8 @@ impl Default for Camera3D {
             up: Vec3::Y,
             fov_y_radians: 56.0_f32.to_radians(),
             aspect: 16.0 / 9.0,
-            z_near: 0.25,
-            z_far: 380.0,
+            z_near: 0.45,
+            z_far: 320.0,
         }
     }
 }

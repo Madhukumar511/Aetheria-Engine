@@ -1,11 +1,12 @@
 use aetheria_assets::{
     build_cone_shaft, build_grass_card_tuft, build_rock, build_splat_terrain_mesh,
-    build_water_plane, load_glb_bytes, load_glb_skinned, load_image_bytes,
+    build_water_plane, load_glb_bytes, load_glb_skinned, load_image_bytes, model_xz_half_extents,
     normalize_and_ground_model, LoadedModel, LoadedTexture, SkinData,
 };
 use aetheria_core::{
-    height_at, normal_at, path_x, river_x, Camera3D, DayCycle, InputState, LightingState, NodeId,
-    NodeKind, SceneTree, Transform3D, ARENA_CENTER, ARENA_RADIUS, LAKE_CENTER, SPAWN_POS, WATER_Y,
+    height_at, normal_at, path_x, river_x, Camera3D, CollisionWorld, DayCycle, GrassCrushZone,
+    InputState, LightingState, NodeId, NodeKind, SceneTree, Transform3D, ARENA_CENTER,
+    ARENA_RADIUS, LAKE_CENTER, SPAWN_POS, WATER_Y,
 };
 use aetheria_render::{
     wgpu, DrawBatch, HudBuilder, HudSnapshot, InstanceRaw, Renderer, SkinUniforms, SkinnedBatch,
@@ -125,6 +126,8 @@ struct WorldGpu {
     hero_skin: Option<SkinData>,
     shafts: DrawBatch,
     shaft_anchors: Vec<(Vec3, f32, f32)>,
+    colliders: CollisionWorld,
+    grass_instances: u32,
 }
 
 pub struct AetheriaEngineApp {
@@ -213,7 +216,7 @@ impl Default for AetheriaEngineApp {
             input: InputState::default(),
             player_pos: hero_pos,
             player_vel_y: 0.0,
-            player_yaw: 0.0,
+            player_yaw: 1.57,
             anim_time: 0.0,
             active_clip: "idle",
             hero_hp: 1.0,
@@ -227,8 +230,8 @@ impl Default for AetheriaEngineApp {
             blocking: false,
             sprint_toggle: false,
             locked_on: false,
-            cam_yaw: 0.0,
-            cam_pitch: 0.22,
+            cam_yaw: 1.57,
+            cam_pitch: 0.16,
             mouse_dragging: false,
             last_mouse_pos: None,
             start_time: now,
@@ -296,6 +299,7 @@ impl AetheriaEngineApp {
             ("models/tree-willow.glb", 9.4, 10, 0.18),
         ];
         let mut shaft_anchors = Vec::with_capacity(18);
+        let mut colliders = CollisionWorld::new();
         for (path, h, target_count, sway) in tree_specs {
             let Some(model) = load_static_glb(path, Some(h)) else {
                 continue;
@@ -333,6 +337,7 @@ impl AetheriaEngineApp {
                 );
                 let v = 0.88 + next_f() * 0.24;
                 insts.push(InstanceRaw::from_mat(m, [v, v * 0.99, v * 0.95, 1.0], 0.78, 0.0, 0.42, sway));
+                colliders.add_circle(Vec2::new(x, z), 0.72 * s, false);
                 if shaft_anchors.len() < 18 && (Vec2::new(x, z) - SPAWN_POS).length() < 62.0 {
                     shaft_anchors.push((Vec3::new(x, y + h * s * 0.78, z), 21.0, 2.8 + next_f() * 1.4));
                 }
@@ -356,6 +361,7 @@ impl AetheriaEngineApp {
                 &[InstanceRaw::from_mat(m, [1.0, 1.0, 1.0, 1.0], 0.78, 0.0, 0.45, 0.12)],
                 true,
             ));
+            colliders.add_circle(Vec2::new(hx, hz), 1.15, true);
             shaft_anchors.push((Vec3::new(hx, height_at(hx, hz) + 10.0, hz), 22.0, 3.6));
         }
 
@@ -368,7 +374,7 @@ impl AetheriaEngineApp {
             shaft_anchors.push((Vec3::new(x, height_at(x, z) + 12.0, z), 22.0, 3.2));
         }
 
-        // 3. Frontier buildings around homestead & trail
+        // 3. Frontier buildings around homestead & trail (exact GLB OBBs block both actors AND grass!)
         let buildings = [
             ("models/cabin.glb", 5.8, -14.0, 44.0, 0.45),
             ("models/barn.glb", 8.2, -26.0, 56.0, 1.3),
@@ -378,6 +384,7 @@ impl AetheriaEngineApp {
         ];
         for (path, h, bx, bz, yaw) in buildings {
             if let Some(model) = load_static_glb(path, Some(h)) {
+                let (hx, hz) = model_xz_half_extents(&model);
                 let m = Mat4::from_scale_rotation_translation(
                     Vec3::ONE,
                     Quat::from_rotation_y(yaw),
@@ -390,11 +397,14 @@ impl AetheriaEngineApp {
                     &[InstanceRaw::from_mat(m, [1.0; 4], 0.80, 0.05, 0.25, 0.0)],
                     true,
                 ));
+                colliders.add_obb(Vec2::new(bx, bz), Vec2::new(hx * 0.92, hz * 0.92), yaw, true);
             }
         }
 
-        // 4. Props (boulders, fences, signposts, lanterns, barrels, crates)
+        // 4. Props (boulders, fences, signposts, lanterns, barrels, crates) — all solid & grass-cleared!
         if let Some(boulder) = load_static_glb("models/prop-boulder.glb", Some(2.2)) {
+            let (bhx, bhz) = model_xz_half_extents(&boulder);
+            let base_r = bhx.max(bhz);
             let mut rocks = Vec::with_capacity(64);
             for _ in 0..120 {
                 if rocks.len() >= 64 {
@@ -412,8 +422,9 @@ impl AetheriaEngineApp {
                     Quat::from_rotation_y(next_f() * std::f32::consts::TAU),
                     Vec3::new(x, y - 0.25, z),
                 );
-                let v = 0.78 + next_f() * 0.3;
-                rocks.push(InstanceRaw::from_mat(m, [v, v * 0.96, v * 0.9, 1.0], 0.86, 0.04, 0.22, 0.0));
+                let v = 0.36 + next_f() * 0.18;
+                rocks.push(InstanceRaw::from_mat(m, [v, v * 0.95, v * 0.88, 1.0], 0.90, 0.02, 0.12, 0.0));
+                colliders.add_circle(Vec2::new(x, z), base_r * s * 0.90, true);
             }
             batches.extend(upload_model_batches(renderer, "boulder", &boulder, &rocks, true));
         }
@@ -428,6 +439,7 @@ impl AetheriaEngineApp {
         ];
         for (path, h, px, pz, yaw) in prop_placements {
             if let Some(m_glb) = load_static_glb(path, Some(h)) {
+                let (hx, hz) = model_xz_half_extents(&m_glb);
                 let m = Mat4::from_scale_rotation_translation(
                     Vec3::ONE,
                     Quat::from_rotation_y(yaw),
@@ -440,16 +452,19 @@ impl AetheriaEngineApp {
                     &[InstanceRaw::from_mat(m, [1.0; 4], 0.78, 0.08, 0.30, 0.0)],
                     true,
                 ));
+                colliders.add_obb(Vec2::new(px, pz), Vec2::new(hx * 0.95, hz * 0.95), yaw, true);
             }
         }
 
-        // 5. Real Horse & Nova NPC near spawn clearing
+        // 5. Real Horse & Nova NPC near spawn clearing (solid colliders + grass excluded!)
         if let Some(horse) = load_static_glb("models/horse.glb", Some(2.15)) {
+            let (hx_e, hz_e) = model_xz_half_extents(&horse);
             let hx = 4.6;
             let hz = 47.0;
+            let hyaw = -2.1;
             let m = Mat4::from_scale_rotation_translation(
                 Vec3::ONE,
-                Quat::from_rotation_y(-2.1),
+                Quat::from_rotation_y(hyaw),
                 Vec3::new(hx, height_at(hx, hz) - 0.02, hz),
             );
             batches.extend(upload_model_batches(
@@ -459,10 +474,11 @@ impl AetheriaEngineApp {
                 &[InstanceRaw::from_mat(m, [1.0; 4], 0.68, 0.0, 0.45, 0.0)],
                 true,
             ));
+            colliders.add_obb(Vec2::new(hx, hz), Vec2::new(hx_e * 0.85, hz_e * 0.85), hyaw, true);
         }
         if let Some(nova) = load_static_glb("models/nova.glb", Some(1.72)) {
             let nx = -5.4;
-            let nz = 45.5;
+            let nz = 48.2;
             let m = Mat4::from_scale_rotation_translation(
                 Vec3::ONE,
                 Quat::from_rotation_y(1.1),
@@ -475,6 +491,7 @@ impl AetheriaEngineApp {
                 &[InstanceRaw::from_mat(m, [1.0; 4], 0.74, 0.05, 0.42, 0.0)],
                 true,
             ));
+            colliders.add_circle(Vec2::new(nx, nz), 0.55, false);
         }
 
         // 6. Real Boss Golem in the Boss Arena
@@ -518,15 +535,15 @@ impl AetheriaEngineApp {
 
         // 8. Dense Waist-High Textured Meadow Grass (real `grass_tuft.png` alpha cards!)
         let grass_tex = load_tex("textures/grass_tuft.png");
-        let mut grass_inst = Vec::with_capacity(5200);
-        for i in 0..8000 {
-            if grass_inst.len() >= 5200 {
+        let mut grass_inst = Vec::with_capacity(6800);
+        for i in 0..10500 {
+            if grass_inst.len() >= 6800 {
                 break;
             }
-            let (x, z) = if i < 6200 {
+            let (x, z) = if i < 8200 {
                 let ang = next_f() * std::f32::consts::TAU;
-                let rad = next_f().sqrt() * 58.0;
-                (SPAWN_POS.x + ang.cos() * rad, SPAWN_POS.y - 10.0 + ang.sin() * rad)
+                let rad = next_f().sqrt() * 42.0;
+                (SPAWN_POS.x + ang.cos() * rad, SPAWN_POS.y - 6.0 + ang.sin() * rad)
             } else {
                 ((next_f() - 0.5) * 190.0, (next_f() - 0.5) * 190.0)
             };
@@ -534,19 +551,22 @@ impl AetheriaEngineApp {
             if y < WATER_Y + 0.06 || normal_at(x, z).y < 0.78 {
                 continue;
             }
+            if colliders.blocks_grass(Vec2::new(x, z), 0.45) {
+                continue;
+            }
             // Slightly shorter right under the trail center so path reads clearly
             let path_d = (x - path_x(z)).abs();
-            let h_scale = if path_d < 1.6 { 0.35 + next_f() * 0.22 } else { 0.72 + next_f() * 0.68 };
-            let w_scale = 0.78 + next_f() * 0.62;
+            let h_scale = if path_d < 1.3 { 0.42 + next_f() * 0.25 } else { 0.80 + next_f() * 0.65 };
+            let w_scale = 0.88 + next_f() * 0.68;
             let m = Mat4::from_scale_rotation_translation(
                 Vec3::new(w_scale, h_scale, w_scale),
                 Quat::from_rotation_y(next_f() * std::f32::consts::TAU),
                 Vec3::new(x, y - 0.06, z),
             );
             let warm = next_f();
-            // Mix emerald meadow blades & golden-olive seed tufts just like screenshot
-            let tint = [0.76 + warm * 0.44, 0.88 + warm * 0.22, 0.58 + warm * 0.16, 1.0];
-            grass_inst.push(InstanceRaw::from_mat(m, tint, 0.72, 0.0, 0.56, 0.28));
+            // Deep emerald-olive meadow blades mixed with golden-straw tips; tint.a = 0.0 enables dynamic GPU grass flattening
+            let tint = [0.54 + warm * 0.36, 0.66 + warm * 0.24, 0.34 + warm * 0.14, 0.0];
+            grass_inst.push(InstanceRaw::from_mat(m, tint, 0.78, 0.0, 0.34, 0.28));
         }
         batches.push(renderer.create_batch(
             "meadow_grass",
@@ -595,11 +615,14 @@ impl AetheriaEngineApp {
         );
 
         log::info!(
-            "Aetheria Engine ready: {} draw batches, {} grass tufts, {} light shafts",
+            "Aetheria Engine ready: {} draw batches, {} grass tufts, {} light shafts, {} colliders",
             batches.len(),
             grass_inst.len(),
-            shaft_anchors.len()
+            shaft_anchors.len(),
+            colliders.len() + 1,
         );
+        colliders.add_circle(Vec2::new(self.boss_pos.x, self.boss_pos.z), 2.4, true);
+        let grass_instances = grass_inst.len() as u32;
 
         WorldGpu {
             terrain,
@@ -612,6 +635,8 @@ impl AetheriaEngineApp {
             hero_skin,
             shafts,
             shaft_anchors,
+            colliders,
+            grass_instances,
         }
     }
 
@@ -666,7 +691,7 @@ impl AetheriaEngineApp {
             self.trigger_attack(false);
             return true;
         }
-        if (pos - Vec2::new(col0 - gap * 2.15, row0)).length() < btn_r {
+        if (pos - Vec2::new(col0 - gap * 1.15, row0)).length() < btn_r {
             self.sprint_toggle = !self.sprint_toggle;
             return true;
         }
@@ -692,10 +717,6 @@ impl AetheriaEngineApp {
         }
         if (pos - Vec2::new(col0 - gap * 1.05, row0 - gap * 2.15)).length() < btn_r {
             self.locked_on = !self.locked_on;
-            return true;
-        }
-        if (pos - Vec2::new(col0 - gap * 1.15, row0)).length() < btn_r {
-            // Talk/Interact placeholder tap
             return true;
         }
         false
@@ -784,6 +805,15 @@ impl AetheriaEngineApp {
             self.active_clip = if sprinting { "run" } else { "walk" };
         } else {
             self.active_clip = "idle";
+        }
+
+        // Resolve horizontal collision against trees, Hero Oak, building OBBs, props, boulders, horse, nova, and boss
+        if let Some(world) = &self.world {
+            let pxz = world
+                .colliders
+                .resolve_circle(Vec2::new(self.player_pos.x, self.player_pos.z), 0.45);
+            self.player_pos.x = pxz.x.clamp(-126.0, 126.0);
+            self.player_pos.z = pxz.y.clamp(-126.0, 126.0);
         }
 
         let ground_y = height_at(self.player_pos.x, self.player_pos.z).max(WATER_Y + 0.02);
@@ -937,6 +967,14 @@ impl AetheriaEngineApp {
         );
         renderer.upload_hud(&hud.vertices);
 
+        // Feed live dynamic grass-flattening crush zones (Wade, Horse, Nova, Boss — supports any vehicle via vehicle_grass_crush_zones!)
+        renderer.crush_zones = [
+            GrassCrushZone::new(self.player_pos, 1.05),
+            GrassCrushZone::new(Vec3::new(4.6, height_at(4.6, 47.0), 47.0), 1.65),
+            GrassCrushZone::new(Vec3::new(-5.4, height_at(-5.4, 48.2), 48.2), 0.95),
+            GrassCrushZone::new(self.boss_pos, 3.8),
+        ];
+
         let refs: Vec<&DrawBatch> = world.batches.iter().collect();
         if let Err(err) = renderer.render_frame(
             &self.camera,
@@ -1088,6 +1126,261 @@ fn android_main(app: android_activity::AndroidApp) {
         .build()
         .expect("Failed to create Android EventLoop");
     run_event_loop(event_loop);
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn capture_proof_pack(out_dir: &str) -> Result<(), String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+    let t0 = Instant::now();
+    let mut renderer = Renderer::new_headless(1280, 580).map_err(|e| format!("headless init: {e}"))?;
+    let mut app = AetheriaEngineApp::default();
+    let world = app.build_world(&renderer);
+    let load_ms = t0.elapsed().as_millis();
+    app.world = Some(world);
+
+    let capture_one = |app: &mut AetheriaEngineApp,
+                       renderer: &mut Renderer,
+                       cam_pos: Vec3,
+                       cam_target: Vec3,
+                       elapsed: f32,
+                       clip: &'static str,
+                       anim_t: f32,
+                       filename: &str,
+                       with_hud: bool|
+     -> Result<aetheria_render::RenderStats, String> {
+        let lighting = app.day.sample();
+        app.camera.position = cam_pos;
+        app.camera.target = cam_target;
+        app.camera.aspect = renderer.size.0 as f32 / renderer.size.1.max(1) as f32;
+        app.active_clip = clip;
+        app.anim_time = anim_t;
+
+        let world = app.world.as_mut().unwrap();
+        if let Some(skin) = &world.hero_skin {
+            let mut mats = [Mat4::IDENTITY; 64];
+            skin.compute_joint_matrices(clip, anim_t, &mut mats);
+            let mut bone_arr = [Mat4::IDENTITY.to_cols_array_2d(); 64];
+            for (i, m) in mats.iter().enumerate() {
+                bone_arr[i] = m.to_cols_array_2d();
+            }
+            let hero_model = Mat4::from_scale_rotation_translation(
+                Vec3::ONE,
+                Quat::from_rotation_y(app.player_yaw),
+                app.player_pos,
+            );
+            renderer.update_skin_uniforms(&SkinUniforms {
+                model: hero_model.to_cols_array_2d(),
+                tint: [1.04, 1.02, 1.0, 1.0],
+                mat: [0.76, 0.0, 0.48, 0.0],
+                bones: bone_arr,
+            });
+        }
+        AetheriaEngineApp::update_shaft_instances(
+            &mut world.shafts,
+            &world.shaft_anchors,
+            &lighting,
+            &renderer.queue,
+        );
+        // Update boss orientation
+        let boss_to_hero = app.player_pos - app.boss_pos;
+        let boss_yaw = yaw_for_neg_z_forward(
+            Vec3::new(boss_to_hero.x, 0.0, boss_to_hero.z).normalize_or(Vec3::Z),
+        );
+        let boss_mat = Mat4::from_scale_rotation_translation(
+            Vec3::ONE,
+            Quat::from_rotation_y(boss_yaw),
+            app.boss_pos,
+        );
+        for bi in world.boss_batch_range.clone() {
+            world.batches[bi].instances.update(
+                &renderer.queue,
+                &[InstanceRaw::from_mat(boss_mat, [1.06, 0.96, 0.92, 1.0], 0.72, 0.14, 0.55, 0.0)],
+            );
+        }
+        // Update gold nuggets
+        let gold_inst: Vec<InstanceRaw> = app
+            .gold_positions
+            .iter()
+            .enumerate()
+            .map(|(i, (p, taken))| {
+                let s = if *taken { 0.0 } else { 0.44 };
+                let bob = (elapsed * 2.6 + i as f32).sin() * 0.16;
+                let m = Mat4::from_scale_rotation_translation(
+                    Vec3::splat(s),
+                    Quat::from_rotation_y(elapsed * 1.8 + i as f32),
+                    Vec3::new(p.x, p.y + bob, p.z),
+                );
+                InstanceRaw::from_mat(m, [1.0, 0.88, 0.28, 1.0], 0.22, 0.92, 0.85, 0.0)
+            })
+            .collect();
+        world.batches[world.gold_batch_idx]
+            .instances
+            .update(&renderer.queue, &gold_inst);
+
+        if with_hud {
+            let mut hud = HudBuilder::new(renderer.size.0 as f32, renderer.size.1 as f32);
+            hud.build_full_hud(
+                &app.input,
+                &lighting,
+                &HudSnapshot {
+                    player_xz: Vec2::new(app.player_pos.x, app.player_pos.z),
+                    player_yaw: app.player_yaw,
+                    cam_yaw: app.cam_yaw,
+                    boss_hp: app.boss_hp,
+                    hero_hp: app.hero_hp,
+                    stamina: app.stamina,
+                    gold_found: app.gold_found,
+                    gold_total: app.gold_positions.len() as u32,
+                    locked_on: app.locked_on,
+                    sprinting: app.sprint_toggle,
+                    blocking: app.blocking,
+                    attack_flash: app.attack_timer,
+                    fps: 0.0,
+                },
+            );
+            renderer.upload_hud(&hud.vertices);
+        } else {
+            renderer.upload_hud(&[]);
+        }
+
+        renderer.crush_zones = [
+            GrassCrushZone::new(app.player_pos, 1.05),
+            GrassCrushZone::new(Vec3::new(4.6, height_at(4.6, 47.0), 47.0), 1.65),
+            GrassCrushZone::new(Vec3::new(-5.4, height_at(-5.4, 48.2), 48.2), 0.95),
+            GrassCrushZone::new(app.boss_pos, 3.8),
+        ];
+
+        let refs: Vec<&DrawBatch> = world.batches.iter().collect();
+        let (rgba, stats) = renderer
+            .render_to_rgba(
+                &app.camera,
+                &lighting,
+                cam_target,
+                elapsed,
+                &world.terrain,
+                &world.terrain_bg,
+                &world.hero_skinned,
+                &refs,
+                &world.water,
+                &world.shafts,
+            )
+            .map_err(|e| format!("render_to_rgba {filename}: {e}"))?;
+
+        let path = format!("{out_dir}/{filename}");
+        image::save_buffer(
+            &path,
+            &rgba,
+            renderer.size.0,
+            renderer.size.1,
+            image::ColorType::Rgba8,
+        )
+        .map_err(|e| format!("save {path}: {e}"))?;
+        Ok(stats)
+    };
+
+    // 1. Reference spawn view at 17:41 Golden Hour (facing West: SW | W | NW)
+    app.day.set_hours(17.6833);
+    app.cam_yaw = 1.57;
+    app.player_yaw = 1.57;
+    let focus = app.player_pos + Vec3::new(0.0, 1.48, 0.0);
+    let cp = 0.16_f32.cos();
+    let cam_ref = focus + Vec3::new(1.57_f32.sin() * cp * 5.4, 0.16_f32.sin() * 5.4 + 0.65, 1.57_f32.cos() * cp * 5.4);
+    let stats = capture_one(&mut app, &mut renderer, cam_ref, focus, 2.0, "idle", 0.3, "01_reference_1741.png", true)?;
+    let grass_cnt = app.world.as_ref().unwrap().grass_instances;
+    println!(
+        "STATS load_ms={load_ms} draw_calls={} shadow_draw_calls={} triangles={} grass_instances={} grass_draw_calls=1",
+        stats.draw_calls, stats.shadow_draw_calls, stats.triangles, grass_cnt
+    );
+
+    // 2. Wade close-up in walk pose
+    let w_focus = app.player_pos + Vec3::new(0.0, 1.05, 0.0);
+    let w_cam = app.player_pos + Vec3::new(-2.4, 1.35, 1.9);
+    capture_one(&mut app, &mut renderer, w_cam, w_focus, 2.5, "walk", 0.35, "02_wade_closeup.png", false)?;
+
+    // 3. Boss Arena shot
+    let b_focus = app.boss_pos + Vec3::new(0.0, 5.2, 0.0);
+    let b_cam = app.boss_pos + Vec3::new(16.0, 6.8, 12.0);
+    capture_one(&mut app, &mut renderer, b_cam, b_focus, 3.0, "idle", 0.0, "03_boss_arena.png", false)?;
+
+    // 4. Horse near spawn clearing
+    let hx = 4.6;
+    let hz = 47.0;
+    let h_pos = Vec3::new(hx, height_at(hx, hz), hz);
+    capture_one(
+        &mut app,
+        &mut renderer,
+        h_pos + Vec3::new(-3.2, 1.65, 3.6),
+        h_pos + Vec3::new(0.0, 1.1, 0.0),
+        3.2,
+        "idle",
+        0.0,
+        "04_horse_spawn.png",
+        false,
+    )?;
+
+    // 5. Frontier buildings & Nova
+    let n_pos = Vec3::new(-9.0, height_at(-9.0, 44.0), 44.0);
+    capture_one(
+        &mut app,
+        &mut renderer,
+        n_pos + Vec3::new(9.5, 4.2, 11.5),
+        n_pos + Vec3::new(-3.5, 2.0, -1.0),
+        3.4,
+        "idle",
+        0.0,
+        "05_buildings_nova.png",
+        false,
+    )?;
+
+    // 6. Sun glow & optical lens reflection shot (facing WSW toward sun!)
+    let sun_dir = app.day.sample().sun_dir.normalize();
+    let s_focus = app.player_pos + Vec3::new(0.0, 1.6, 0.0) + Vec3::new(sun_dir.x, 0.0, sun_dir.z).normalize() * 8.0;
+    let s_cam = app.player_pos + Vec3::new(0.0, 1.6, 0.0) - Vec3::new(sun_dir.x, 0.0, sun_dir.z).normalize() * 5.2 + Vec3::new(0.0, 0.55, 0.0);
+    app.cam_yaw = yaw_for_neg_z_forward(Vec3::new(sun_dir.x, 0.0, sun_dir.z).normalize());
+    capture_one(&mut app, &mut renderer, s_cam, s_focus + Vec3::new(0.0, 1.4, 0.0), 3.6, "idle", 0.0, "06_sun_reflection.png", true)?;
+
+    // 7. Short movement sequence (walk -> run, compass turn, stamina drain, gold collect, clock advance)
+    app.day.set_hours(17.6833);
+    app.player_pos = Vec3::new(SPAWN_POS.x, height_at(SPAWN_POS.x, SPAWN_POS.y), SPAWN_POS.y);
+    app.cam_yaw = 1.57;
+    app.player_yaw = 1.57;
+    app.sprint_toggle = false;
+    for i in 0..16 {
+        let t = i as f32 * 0.22;
+        app.day.tick(1.0); // visible clock progression
+        if i >= 8 {
+            app.sprint_toggle = true;
+            app.stamina = (app.stamina - 0.06).max(0.18);
+        }
+        let dir = Vec3::new(-1.0, 0.0, 0.42).normalize();
+        app.player_pos += dir * if i >= 8 { 1.25 } else { 0.78 };
+        if let Some(world) = &app.world {
+            let pxz = world
+                .colliders
+                .resolve_circle(Vec2::new(app.player_pos.x, app.player_pos.z), 0.45);
+            app.player_pos.x = pxz.x;
+            app.player_pos.z = pxz.y;
+        }
+        app.player_pos.y = height_at(app.player_pos.x, app.player_pos.z);
+        app.player_yaw = yaw_for_neg_z_forward(dir);
+        app.cam_yaw = 1.96 + (i as f32 * 0.03);
+        let focus_i = app.player_pos + Vec3::new(0.0, 1.48, 0.0);
+        let cp = 0.18_f32.cos();
+        let cam_i = focus_i + Vec3::new(app.cam_yaw.sin() * cp * 5.4, 0.18_f32.sin() * 5.4 + 0.65, app.cam_yaw.cos() * cp * 5.4);
+        capture_one(
+            &mut app,
+            &mut renderer,
+            cam_i,
+            focus_i,
+            4.0 + t,
+            if i >= 8 { "run" } else { "walk" },
+            t * 1.4,
+            &format!("seq_{i:02}.png"),
+            true,
+        )?;
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
