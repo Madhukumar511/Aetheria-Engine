@@ -40,6 +40,8 @@ pub struct HudSnapshot {
     pub locked_on: bool,
     pub sprinting: bool,
     pub blocking: bool,
+    pub equipped: bool,
+    pub emote_active: bool,
     pub attack_flash: f32,
     pub fps: f32,
 }
@@ -202,11 +204,14 @@ impl HudBuilder {
             2.1 * sc,
             ivory,
         );
-        let boss_dist = (s.player_xz - ARENA_CENTER).length().round() as i32;
+        let boss_delta = ARENA_CENTER - s.player_xz;
+        let boss_dist = boss_delta.length().round() as i32;
+        let bearing = (boss_delta.x.atan2(-boss_delta.y).to_degrees()).rem_euclid(360.0);
+        let dir_lbl = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][(((bearing + 22.5) / 45.0).floor() as usize) % 8];
         self.push_text_left(
             26.0 * sc,
             61.0 * sc,
-            &format!("BOSS {}M", boss_dist),
+            &format!("BOSS {}M {}", boss_dist, dir_lbl),
             2.0 * sc,
             [0.36, 0.92, 0.62, 0.94],
         );
@@ -312,30 +317,37 @@ impl HudBuilder {
         self.push_circle(kx, ky, 21.0 * sc, [0.46, 0.36, 0.22, 0.88]);
         self.push_ring(kx, ky, 21.0 * sc, 0.06, gold);
 
-        // 6. Right Full Combat Action Cluster (matches screenshot!)
-        let btn_r = 25.0 * sc;
-        let gap = 58.0 * sc;
-        let col0 = w - 42.0 * sc;
-        let row0 = h - 46.0 * sc;
+        // 6. Right Full Combat Action Grid (matches original Aetheria: Twin Worlds 3-row layout!)
+        let btn_r = 23.0 * sc;
+        let gap_x = 56.0 * sc;
+        let gap_y = 56.0 * sc;
+        let col_r = w - 34.0 * sc;
+        let row_b = h - 40.0 * sc;
 
-        let btns: [(&str, f32, f32, f32, bool); 8] = [
-            ("ATK", col0, row0, 32.0 * sc, s.attack_flash > 0.0),
-            ("RUN", col0 - gap * 1.15, row0, btn_r, s.sprinting),
-            ("JUMP", col0, row0 - gap * 1.15, btn_r, false),
-            ("DODGE", col0 - gap * 1.05, row0 - gap * 1.15, btn_r, false),
-            ("BLOCK", col0 - gap * 2.05, row0 - gap * 1.15, btn_r, s.blocking),
-            ("HEAVY", col0 - gap * 3.05, row0 - gap * 1.15, btn_r, false),
-            ("RESET", col0, row0 - gap * 2.15, btn_r, false),
-            ("LOCK", col0 - gap * 1.05, row0 - gap * 2.15, btn_r, s.locked_on),
+        let btns: [(&str, f32, f32, f32, bool); 11] = [
+            // Row 3 (top)
+            ("EMOTE", col_r - gap_x * 3.0, row_b - gap_y * 2.0, btn_r, s.emote_active),
+            ("EQUIP", col_r - gap_x * 2.0, row_b - gap_y * 2.0, btn_r, s.equipped),
+            ("LOCK", col_r - gap_x * 1.0, row_b - gap_y * 2.0, btn_r, s.locked_on),
+            ("RESET", col_r, row_b - gap_y * 2.0, btn_r, false),
+            // Row 2 (mid)
+            ("HEAVY", col_r - gap_x * 3.0, row_b - gap_y * 1.0, btn_r, false),
+            ("BLOCK", col_r - gap_x * 2.0, row_b - gap_y * 1.0, btn_r, s.blocking),
+            ("DODGE", col_r - gap_x * 1.0, row_b - gap_y * 1.0, btn_r, false),
+            ("JUMP", col_r, row_b - gap_y * 1.0, btn_r, false),
+            // Row 1 (bot)
+            ("RUN", col_r - gap_x * 3.0, row_b, btn_r, s.sprinting),
+            ("TALK", col_r - gap_x * 2.0, row_b, btn_r, false),
+            ("ATK", col_r, row_b, 30.0 * sc, s.attack_flash > 0.0),
         ];
 
         for (label, bx, by, r, active) in btns {
-            let bg = if active { [0.36, 0.24, 0.08, 0.84] } else { btn_bg };
+            let bg = if active { [0.36, 0.24, 0.08, 0.86] } else { btn_bg };
             let ring = if active || label == "ATK" { gold } else { btn_ring };
             let ring_t = if label == "ATK" { 0.08 } else { 0.055 };
             self.push_circle(bx, by, r, bg);
             self.push_ring(bx, by, r, ring_t, ring);
-            let txt_px = if label == "ATK" { 2.0 * sc } else { 1.45 * sc };
+            let txt_px = if label == "ATK" { 2.0 * sc } else { 1.38 * sc };
             self.push_text_centered(bx, by, label, txt_px, if active { [1.0, 0.94, 0.72, 1.0] } else { ivory });
         }
     }

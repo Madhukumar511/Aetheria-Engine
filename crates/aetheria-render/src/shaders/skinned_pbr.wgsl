@@ -144,17 +144,28 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let spec = fresnel * spec_pow * n_dot_l * (1.0 - rough * 0.65);
 
     let direct_rad = u.light_color.rgb * u.light_color.w;
-    let direct = (albedo * (1.0 - metal) * n_dot_l + spec * 0.45) * direct_rad * shadow;
-    let hemi_col = mix(u.ground_bounce.rgb, mix(u.sky_horizon.rgb, u.sky_top.rgb, 0.45), n.y * 0.5 + 0.5);
-    let ambient = albedo * hemi_col * u.ground_bounce.w;
-    let rim = pow(1.0 - n_dot_v, 3.0) * rim_str * (0.35 + 0.65 * max(dot(v, -l), 0.0));
-    let rim_col = mix(u.sky_horizon.rgb, u.light_color.rgb, 0.62) * rim * (0.30 + 0.70 * shadow);
+    let direct = (albedo * (1.0 - metal) * n_dot_l + spec * 0.52) * direct_rad * (0.14 + 0.86 * shadow);
+    let cool_shade = mix(vec3<f32>(0.22, 0.28, 0.34), u.sky_top.rgb, 0.5);
+    let hemi_col = mix(u.ground_bounce.rgb * 0.82, mix(u.sky_horizon.rgb, cool_shade, 0.55), n.y * 0.5 + 0.5);
+    let ambient = albedo * hemi_col * u.ground_bounce.w * 0.78;
+    let rim = pow(1.0 - n_dot_v, 2.8) * rim_str * (0.30 + 0.70 * max(dot(v, -l), 0.0));
+    let rim_col = mix(u.sky_horizon.rgb, u.light_color.rgb, 0.72) * rim * (0.28 + 0.72 * shadow);
 
-    var color = ambient + direct + rim_col + mat_u.params.yzw;
+    let r_vec = reflect(-v, n);
+    let r_sky = mix(u.sky_horizon.rgb, u.sky_top.rgb, pow(clamp(r_vec.y, 0.0, 1.0), 0.55));
+    let r_env = mix(u.ground_bounce.rgb, r_sky, smoothstep(-0.12, 0.14, r_vec.y))
+        + u.light_color.rgb * pow(max(dot(r_vec, l), 0.0), mix(48.0, 6.0, rough)) * (1.0 - rough) * 0.55;
+    let env_refl = r_env * (0.04 + metal * 0.55 + (1.0 - rough) * 0.18) * (0.35 + 0.65 * shadow);
+
+    var color = ambient + direct + rim_col + env_refl + mat_u.params.yzw;
     let dist = length(u.camera_pos.xyz - in.world_pos);
     let d_fog = dist * u.fog_color.w;
     let fog_amt = clamp(1.0 - exp(-(d_fog * d_fog)), 0.0, 0.96);
     color = mix(color, u.fog_color.rgb, fog_amt);
+
+    // Teal-shadow / warm-highlight split color grade (from uploaded dboss shader)
+    let lum = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
+    color *= mix(vec3<f32>(0.92, 1.03, 1.08), vec3<f32>(1.06, 1.0, 0.92), smoothstep(0.04, 0.85, lum));
 
     return vec4<f32>(aces_tonemap(color * u.params.x), 1.0);
 }

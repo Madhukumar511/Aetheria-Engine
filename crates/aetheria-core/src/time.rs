@@ -120,36 +120,36 @@ impl DayCycle {
         let gold = dusk.max(dawn * 0.75);
 
         let (light_color, light_intensity) = if is_day {
-            let warm = Vec3::new(0.96, 0.65, 0.34)
-                .lerp(Vec3::new(1.0, 0.96, 0.88), smoothstep(0.08, 0.58, sun_dir.y))
-                .lerp(Vec3::new(0.98, 0.72, 0.60), dawn * 0.65);
-            let inten = (2.1 + 0.65 * day_f + 0.45 * gold) * smoothstep(-0.04, 0.18, sun_dir.y);
+            let warm = Vec3::new(1.0, 0.62, 0.28)
+                .lerp(Vec3::new(1.0, 0.94, 0.84), smoothstep(0.08, 0.58, sun_dir.y))
+                .lerp(Vec3::new(0.98, 0.68, 0.52), dawn * 0.65);
+            let inten = (2.35 + 0.55 * day_f + 0.50 * gold) * smoothstep(-0.04, 0.18, sun_dir.y);
             (warm, inten)
         } else {
             (Vec3::new(0.60, 0.77, 1.0), 0.85)
         };
 
-        let sky_top = Vec3::new(0.05, 0.09, 0.17)
-            .lerp(Vec3::new(0.22, 0.38, 0.56), day_f)
-            .lerp(Vec3::new(0.28, 0.34, 0.42), dusk * 0.62)
-            .lerp(Vec3::new(0.26, 0.24, 0.38), twi * 0.62);
+        let sky_top = Vec3::new(0.04, 0.08, 0.16)
+            .lerp(Vec3::new(0.18, 0.34, 0.54), day_f)
+            .lerp(Vec3::new(0.24, 0.32, 0.44), dusk * 0.62)
+            .lerp(Vec3::new(0.22, 0.20, 0.36), twi * 0.62);
 
-        let sky_horizon = Vec3::new(0.08, 0.14, 0.23)
-            .lerp(Vec3::new(0.56, 0.62, 0.64), day_f)
-            .lerp(Vec3::new(0.76, 0.58, 0.38), dusk * 0.74)
-            .lerp(Vec3::new(0.78, 0.56, 0.48), dawn * 0.70)
-            .lerp(Vec3::new(0.38, 0.30, 0.40), twi * 0.64);
+        let sky_horizon = Vec3::new(0.07, 0.12, 0.22)
+            .lerp(Vec3::new(0.54, 0.60, 0.64), day_f)
+            .lerp(Vec3::new(0.78, 0.54, 0.32), dusk * 0.76)
+            .lerp(Vec3::new(0.76, 0.52, 0.44), dawn * 0.70)
+            .lerp(Vec3::new(0.34, 0.26, 0.38), twi * 0.64);
 
-        let ground_bounce = Vec3::new(0.08, 0.10, 0.13).lerp(Vec3::new(0.24, 0.19, 0.12), day_f);
-        let fog_density = (0.0080 * (1.0 - day_f) + 0.0034 * day_f).max(0.0034) + gold * 0.0034;
-        let hemi_intensity = 0.32 + 0.36 * day_f;
+        let ground_bounce = Vec3::new(0.06, 0.09, 0.14).lerp(Vec3::new(0.16, 0.14, 0.10), day_f);
+        let fog_density = (0.0076 * (1.0 - day_f) + 0.0028 * day_f).max(0.0028) + gold * 0.0028;
+        let hemi_intensity = 0.22 + 0.28 * day_f;
         let shaft_color = if is_day {
             light_color
         } else {
             Vec3::new(0.58, 0.78, 1.0)
         };
-        let shaft_opacity = if is_day { 0.16 + gold * 0.16 } else { 0.18 };
-        let exposure = (0.76 + (1.0 - day_f) * 0.10 + gold * 0.04).clamp(0.70, 0.94);
+        let shaft_opacity = if is_day { 0.15 + gold * 0.16 } else { 0.18 };
+        let exposure = (0.72 + (1.0 - day_f) * 0.10 + gold * 0.02).clamp(0.68, 0.88);
 
         LightingState {
             hours: h,

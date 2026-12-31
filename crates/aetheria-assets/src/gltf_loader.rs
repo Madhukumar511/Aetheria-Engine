@@ -95,8 +95,7 @@ pub struct SkinData {
 }
 
 impl SkinData {
-    /// Sample named clip at `time_sec` (looping) and write up to `out_mats.len()` skinning matrices.
-    pub fn compute_joint_matrices(&self, clip_name: &str, time_sec: f32, out_mats: &mut [Mat4]) {
+    fn sample_local_pose(&self, clip_name: &str, time_sec: f32) -> Vec<NodeTRS> {
         let mut local = self.rest_trs.clone();
         if let Some(clip) = self.clips.get(clip_name) {
             let t = if clip.duration > 1e-4 {
@@ -127,11 +126,14 @@ impl SkinData {
                 }
             }
         }
+        local
+    }
 
+    fn write_joint_matrices(&self, local: &[NodeTRS], out_mats: &mut [Mat4]) {
         // Compute world matrices with memoized parent recursion (handles arbitrary node ordering).
         let mut world: Vec<Option<Mat4>> = vec![None; self.node_count];
         for i in 0..self.node_count {
-            eval_node_world(i, &local, &self.parents, &mut world);
+            eval_node_world(i, local, &self.parents, &mut world);
         }
 
         let count = out_mats.len().min(self.joint_nodes.len());
@@ -144,6 +146,46 @@ impl SkinData {
         for m in &mut out_mats[count..] {
             *m = Mat4::IDENTITY;
         }
+    }
+
+    /// Sample named clip at `time_sec` (looping) and write up to `out_mats.len()` skinning matrices.
+    pub fn compute_joint_matrices(&self, clip_name: &str, time_sec: f32, out_mats: &mut [Mat4]) {
+        let local = self.sample_local_pose(clip_name, time_sec);
+        self.write_joint_matrices(&local, out_mats);
+    }
+
+    /// Smoothly cross-fade between `clip_a` (`time_a`) and `clip_b` (`time_b`) by `blend` in `[0, 1]`.
+    pub fn compute_blended_joint_matrices(
+        &self,
+        clip_a: &str,
+        time_a: f32,
+        clip_b: &str,
+        time_b: f32,
+        blend: f32,
+        out_mats: &mut [Mat4],
+    ) {
+        let b_w = blend.clamp(0.0, 1.0);
+        if b_w >= 0.999 || clip_a == clip_b {
+            self.compute_joint_matrices(clip_b, time_b, out_mats);
+            return;
+        }
+        if b_w <= 0.001 {
+            self.compute_joint_matrices(clip_a, time_a, out_mats);
+            return;
+        }
+        let mut pose_a = self.sample_local_pose(clip_a, time_a);
+        let pose_b = self.sample_local_pose(clip_b, time_b);
+        for (a, b) in pose_a.iter_mut().zip(pose_b.iter()) {
+            a.translation = a.translation.lerp(b.translation, b_w);
+            let qa = a.rotation.normalize();
+            let mut qb = b.rotation.normalize();
+            if qa.dot(qb) < 0.0 {
+                qb = -qb;
+            }
+            a.rotation = qa.slerp(qb, b_w).normalize();
+            a.scale = a.scale.lerp(b.scale, b_w);
+        }
+        self.write_joint_matrices(&pose_a, out_mats);
     }
 }
 

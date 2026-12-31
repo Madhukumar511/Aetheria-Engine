@@ -88,13 +88,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let gold_f = u.sky_horizon.w;
     let elev = clamp(dir.y, -0.25, 1.0);
 
-    // Rayleigh-like atmospheric zenith -> horizon gradient (never blown white)
-    let horiz_blend = pow(1.0 - clamp(elev, 0.0, 1.0), 2.35);
-    var col = mix(u.sky_top.rgb, u.sky_horizon.rgb, horiz_blend);
+    // Sky dome gradient matching uploaded lighting reference (rich zenith + amber horizon)
+    let horiz_blend = pow(clamp(elev, 0.0, 1.0), 0.55);
+    var col = mix(u.sky_horizon.rgb, u.sky_top.rgb, horiz_blend);
 
     // Subtle below-horizon bounce so distant seam is invisible
     if (elev < 0.0) {
-        col = mix(u.sky_horizon.rgb, u.ground_bounce.rgb, smoothstep(0.0, 0.25, -elev));
+        col = mix(u.sky_horizon.rgb, u.ground_bounce.rgb, clamp(-elev * 2.6, 0.0, 1.0));
     }
 
     let sun_dir = normalize(u.sun_dir.xyz);
@@ -102,12 +102,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sun_dot = max(dot(dir, sun_dir), 0.0);
     let moon_dot = max(dot(dir, moon_dir), 0.0);
 
-    // Soft Mie scattering glow around sun (clamped to prevent whiteout)
-    let sun_vis = smoothstep(-0.08, 0.08, sun_dir.y);
-    let mie = pow(sun_dot, 10.0) * (0.20 + gold_f * 0.24) * sun_vis;
-    let halo = pow(sun_dot, 72.0) * 0.38 * sun_vis;
-    let disk = smoothstep(0.9989, 0.9996, sun_dot) * 1.15 * sun_vis;
-    col += u.light_color.rgb * (mie + halo) + vec3<f32>(1.0, 0.90, 0.72) * disk;
+    // Crisp sun disc + corona (from uploaded dboss sky shader)
+    let sun_vis = clamp(sun_dir.y * 3.2 + 0.42, 0.0, 1.0) * smoothstep(-0.08, 0.05, sun_dir.y);
+    let sun_col = mix(vec3<f32>(1.0, 0.95, 0.81), vec3<f32>(1.0, 0.48, 0.18), gold_f * 0.9);
+    col += sun_col * (pow(sun_dot, 18.0) * 0.34 + pow(sun_dot, 160.0) * 0.85) * sun_vis;
+    col += sun_col * smoothstep(0.9993, 0.99975, sun_dot) * 2.4 * sun_vis;
 
     // Crisp silver-blue moon disk and halo at night/dusk
     let night_vis = 1.0 - day_f;

@@ -80,28 +80,36 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let aspect = clamp(dx / dy, 0.5, 3.0);
     let p = in.ndc;
 
-    // 1. Soft atmospheric sun bloom/veil hugging the sun direction (controlled, no white blowout)
-    let bloom_core = soft_disc(p, sun_ndc, 0.28, aspect) * 0.22;
-    let bloom_wide = soft_disc(p, sun_ndc, 0.66, aspect) * 0.09;
-    let veil_col = mix(vec3<f32>(1.0, 0.86, 0.64), u.light_color.rgb, 0.45);
-    var col = veil_col * (bloom_core + bloom_wide);
+    // 1. Dual-falloff sun halo (from uploaded dboss lighting code)
+    let d_sun = vec2<f32>((p.x - sun_ndc.x) * aspect, p.y - sun_ndc.y) * 0.5;
+    let dist = length(d_sun);
+    let ray_tint = mix(vec3<f32>(1.0, 0.94, 0.82), vec3<f32>(1.0, 0.58, 0.28), u.sky_horizon.w);
+    let halo = exp(-dist * 5.2) * 0.28 + exp(-dist * 18.0) * 0.46;
+    var col = ray_tint * halo;
 
-    // 2. Chromatic optical lens reflection ghosts (teal/emerald core + soft violet/magenta rim)
-    let axis = -sun_ndc;
-    let g1 = soft_disc(p, sun_ndc + axis * 0.62, 0.10, aspect) * 0.13;
-    let g2 = soft_disc(p, sun_ndc + axis * 1.12, 0.26, aspect) * 0.16;
-    let g2_ring = soft_ring(p, sun_ndc + axis * 1.12, 0.27, 0.055, aspect) * 0.095;
-    let g3 = soft_disc(p, sun_ndc + axis * 1.48, 0.36, aspect) * 0.12;
-    let g4 = soft_ring(p, sun_ndc + axis * 1.68, 0.42, 0.095, aspect) * 0.10;
-    let g5 = soft_disc(p, sun_ndc + axis * 0.30, 0.055, aspect) * 0.14;
+    // 2. 4-ring chromatic lens reflection ghosts along screen center axis
+    let to_center = -sun_ndc;
+    for (var i = 1; i <= 4; i++) {
+        let fi = f32(i);
+        let gp = sun_ndc + to_center * (fi * 0.42);
+        let gd = length(vec2<f32>((p.x - gp.x) * aspect, p.y - gp.y) * 0.5);
+        let ring = smoothstep(0.055, 0.0, abs(gd - (0.035 + fi * 0.018)));
+        var gc = vec3<f32>(0.75, 0.45, 1.0);
+        if (i == 1) {
+            gc = vec3<f32>(0.35, 0.65, 1.0);
+        } else if (i == 2) {
+            gc = vec3<f32>(1.0, 0.55, 0.25);
+        } else if (i == 3) {
+            gc = vec3<f32>(0.40, 1.0, 0.75);
+        }
+        col += gc * ring * 0.16;
+    }
 
-    col += vec3<f32>(1.0, 0.82, 0.56) * g5;
-    col += vec3<f32>(0.34, 0.88, 0.74) * (g1 + g2 * 0.92);
-    col += vec3<f32>(0.48, 0.84, 0.98) * g2_ring;
-    col += vec3<f32>(0.30, 0.80, 0.62) * g3 * 0.68;
-    col += vec3<f32>(0.68, 0.42, 0.94) * (g4 + g3 * 0.52);
+    // Soft central emerald/violet flare glow to match reference photo
+    let g_core = soft_disc(p, sun_ndc + to_center * 1.12, 0.24, aspect) * 0.10;
+    col += mix(vec3<f32>(0.34, 0.88, 0.74), vec3<f32>(0.68, 0.42, 0.94), 0.35) * g_core;
 
-    let strength = day_vis * on_screen * (0.78 + 0.22 * u.sky_horizon.w);
+    let strength = day_vis * on_screen * (0.76 + 0.24 * u.sky_horizon.w);
     col *= strength;
     return vec4<f32>(col, 0.0);
 }

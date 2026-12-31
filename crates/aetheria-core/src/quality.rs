@@ -79,17 +79,17 @@ impl QualityPreset {
 
     pub fn lod0_dist(self) -> f32 {
         match self {
-            Self::Low => 28.0,
-            Self::Medium => 42.0,
-            Self::High => 58.0,
+            Self::Low => 48.0,
+            Self::Medium => 78.0,
+            Self::High => 110.0,
         }
     }
 
     pub fn lod1_dist(self) -> f32 {
         match self {
-            Self::Low => 68.0,
-            Self::Medium => 98.0,
-            Self::High => 138.0,
+            Self::Low => 92.0,
+            Self::Medium => 132.0,
+            Self::High => 170.0,
         }
     }
 }

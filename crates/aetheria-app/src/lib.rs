@@ -180,7 +180,10 @@ struct SkinnedActor {
     home: Vec3,
     yaw: f32,
     clip: &'static str,
+    prev_clip: &'static str,
     anim_time: f32,
+    prev_anim_time: f32,
+    clip_blend: f32,
     patrol_radius: f32,
     patrol_speed: f32,
     height: f32,
@@ -266,6 +269,7 @@ pub struct AetheriaEngineApp {
     input: InputState,
 
     player_pos: Vec3,
+    player_vel: Vec3,
     player_vel_y: f32,
     player_yaw: f32,
     hero_hp: f32,
@@ -277,7 +281,9 @@ pub struct AetheriaEngineApp {
 
     attack_timer: f32,
     dodge_timer: f32,
+    emote_timer: f32,
     blocking: bool,
+    equipped: bool,
     sprint_toggle: bool,
     locked_on: bool,
 
@@ -341,6 +347,7 @@ impl Default for AetheriaEngineApp {
             camera: Camera3D::default(),
             input: InputState::default(),
             player_pos: hero_pos,
+            player_vel: Vec3::ZERO,
             player_vel_y: 0.0,
             player_yaw: 1.57,
             hero_hp: 1.0,
@@ -351,7 +358,9 @@ impl Default for AetheriaEngineApp {
             gold_found: 0,
             attack_timer: 0.0,
             dodge_timer: 0.0,
+            emote_timer: 0.0,
             blocking: false,
+            equipped: false,
             sprint_toggle: false,
             locked_on: false,
             cam_yaw: 1.57,
@@ -820,7 +829,10 @@ impl AetheriaEngineApp {
                         home,
                         yaw: 1.57,
                         clip: "idle",
+                        prev_clip: "idle",
                         anim_time: 0.0,
+                        prev_anim_time: 0.0,
+                        clip_blend: 1.0,
                         patrol_radius: patrol_r,
                         patrol_speed: patrol_spd,
                         height: h,
@@ -918,40 +930,67 @@ impl AetheriaEngineApp {
             self.cycle_time_preset();
             return true;
         }
-        let btn_r = 28.0 * sc;
-        let gap = 58.0 * sc;
-        let col0 = w - 42.0 * sc;
-        let row0 = h - 46.0 * sc;
-        if (pos - Vec2::new(col0, row0)).length() < 38.0 * sc {
+        let btn_r = 25.0 * sc;
+        let gap_x = 56.0 * sc;
+        let gap_y = 56.0 * sc;
+        let col_r = w - 34.0 * sc;
+        let row_b = h - 40.0 * sc;
+        // Row 1 (bot): RUN, TALK, ATK
+        if (pos - Vec2::new(col_r, row_b)).length() < 34.0 * sc {
             self.trigger_attack(false);
             return true;
         }
-        if (pos - Vec2::new(col0 - gap * 1.15, row0)).length() < btn_r {
+        if (pos - Vec2::new(col_r - gap_x * 2.0, row_b)).length() < btn_r {
+            // TALK / USE: collect nearest nugget within 4.5m or trigger friendly salute
+            let mut picked = false;
+            for (gp, collected) in &mut self.gold_positions {
+                if !*collected && (*gp - self.player_pos).length() < 4.5 {
+                    *collected = true;
+                    self.gold_found += 1;
+                    picked = true;
+                }
+            }
+            if !picked {
+                self.emote_timer = 0.9;
+            }
+            return true;
+        }
+        if (pos - Vec2::new(col_r - gap_x * 3.0, row_b)).length() < btn_r {
             self.sprint_toggle = !self.sprint_toggle;
             return true;
         }
-        if (pos - Vec2::new(col0, row0 - gap * 1.15)).length() < btn_r {
+        // Row 2 (mid): HEAVY, BLOCK, DODGE, JUMP
+        if (pos - Vec2::new(col_r, row_b - gap_y)).length() < btn_r {
             self.input.jump_pressed = true;
             return true;
         }
-        if (pos - Vec2::new(col0 - gap * 1.05, row0 - gap * 1.15)).length() < btn_r {
-            self.dodge_timer = 0.25;
+        if (pos - Vec2::new(col_r - gap_x * 1.0, row_b - gap_y)).length() < btn_r {
+            self.dodge_timer = 0.28;
             return true;
         }
-        if (pos - Vec2::new(col0 - gap * 2.05, row0 - gap * 1.15)).length() < btn_r {
+        if (pos - Vec2::new(col_r - gap_x * 2.0, row_b - gap_y)).length() < btn_r {
             self.blocking = !self.blocking;
             return true;
         }
-        if (pos - Vec2::new(col0 - gap * 3.05, row0 - gap * 1.15)).length() < btn_r {
+        if (pos - Vec2::new(col_r - gap_x * 3.0, row_b - gap_y)).length() < btn_r {
             self.trigger_attack(true);
             return true;
         }
-        if (pos - Vec2::new(col0, row0 - gap * 2.15)).length() < btn_r {
+        // Row 3 (top): EMOTE, EQUIP, LOCK, RESET
+        if (pos - Vec2::new(col_r, row_b - gap_y * 2.0)).length() < btn_r {
             self.reset_hero();
             return true;
         }
-        if (pos - Vec2::new(col0 - gap * 1.05, row0 - gap * 2.15)).length() < btn_r {
+        if (pos - Vec2::new(col_r - gap_x * 1.0, row_b - gap_y * 2.0)).length() < btn_r {
             self.locked_on = !self.locked_on;
+            return true;
+        }
+        if (pos - Vec2::new(col_r - gap_x * 2.0, row_b - gap_y * 2.0)).length() < btn_r {
+            self.equipped = !self.equipped;
+            return true;
+        }
+        if (pos - Vec2::new(col_r - gap_x * 3.0, row_b - gap_y * 2.0)).length() < btn_r {
+            self.emote_timer = 0.9;
             return true;
         }
         false
@@ -981,7 +1020,10 @@ impl AetheriaEngineApp {
         player_pos: Vec3,
         player_yaw: f32,
         hero_clip: &'static str,
+        hero_speed: f32,
         attack_timer: f32,
+        emote_timer: f32,
+        equipped: bool,
         dt: f32,
         elapsed: f32,
         preset: QualityPreset,
@@ -998,15 +1040,33 @@ impl AetheriaEngineApp {
             }
         }
 
-        // Update 49-bone actors with distance-scaled animation ticks
+        // Update 49-bone actors with smooth pose cross-fading & distance-scaled animation ticks
         for (ai, actor) in world.actors.iter_mut().enumerate() {
             let sb = &mut world.skinned_batches[actor.batch_idx];
             if ai == 0 {
-                // Wade
+                // Wade: velocity-matched stride cadence prevents foot skating at every speed!
                 actor.pos = player_pos;
                 actor.yaw = player_yaw;
-                actor.clip = if attack_timer > 0.0 { "attack" } else { hero_clip };
-                actor.anim_time += dt;
+                let desired = if attack_timer > 0.0 || emote_timer > 0.0 {
+                    "attack"
+                } else {
+                    hero_clip
+                };
+                if desired != actor.clip {
+                    actor.prev_clip = actor.clip;
+                    actor.prev_anim_time = actor.anim_time;
+                    actor.clip = desired;
+                    actor.clip_blend = 0.0;
+                }
+                let anim_rate = match actor.clip {
+                    "walk" => (hero_speed / 2.25).clamp(0.45, 1.45),
+                    "run" => (hero_speed / 4.4).clamp(0.65, 1.40),
+                    "attack" if emote_timer > 0.0 && attack_timer <= 0.0 => 0.62,
+                    _ => 1.0,
+                };
+                actor.anim_time += dt * anim_rate;
+                actor.prev_anim_time += dt;
+                actor.clip_blend = (actor.clip_blend + dt / 0.18).min(1.0);
                 sb.visible = true;
                 sb.cast_shadow = true;
             } else {
@@ -1017,7 +1077,6 @@ impl AetheriaEngineApp {
                 if !sb.visible {
                     continue;
                 }
-                // Distance-scaled animation tick rate
                 actor.anim_tick_counter = actor.anim_tick_counter.wrapping_add(1);
                 let should_tick = if dist < 32.0 {
                     true
@@ -1027,7 +1086,7 @@ impl AetheriaEngineApp {
                     false
                 };
                 if should_tick {
-                    let ang = elapsed * actor.patrol_speed * 0.28 + ai as f32 * 2.1;
+                    let ang = elapsed * actor.patrol_speed * 0.24 + ai as f32 * 2.1;
                     let nx = actor.home.x + ang.cos() * actor.patrol_radius;
                     let nz = actor.home.z + ang.sin() * actor.patrol_radius;
                     let ny = if actor.name == "FrostWyvern" {
@@ -1038,14 +1097,30 @@ impl AetheriaEngineApp {
                     let move_dir = Vec3::new(nx - actor.pos.x, 0.0, nz - actor.pos.z).normalize_or(Vec3::NEG_Z);
                     actor.pos = Vec3::new(nx, ny, nz);
                     actor.yaw = yaw_for_neg_z_forward(move_dir);
-                    actor.clip = if dist < 6.0 { "attack" } else { "walk" };
-                    actor.anim_time += if dist < 32.0 { dt } else { dt * 4.0 };
+                    let desired = if dist < 6.0 { "attack" } else { "walk" };
+                    if desired != actor.clip {
+                        actor.prev_clip = actor.clip;
+                        actor.prev_anim_time = actor.anim_time;
+                        actor.clip = desired;
+                        actor.clip_blend = 0.0;
+                    }
+                    let step_dt = if dist < 32.0 { dt } else { dt * 4.0 };
+                    actor.anim_time += step_dt * 0.85;
+                    actor.prev_anim_time += step_dt * 0.85;
+                    actor.clip_blend = (actor.clip_blend + step_dt / 0.22).min(1.0);
                 } else if frame_counter > 2 {
                     continue;
                 }
             }
 
-            actor.skin.compute_joint_matrices(actor.clip, actor.anim_time, &mut actor.mats_scratch);
+            actor.skin.compute_blended_joint_matrices(
+                actor.prev_clip,
+                actor.prev_anim_time,
+                actor.clip,
+                actor.anim_time,
+                actor.clip_blend,
+                &mut actor.mats_scratch,
+            );
             let mut bone_arr = [Mat4::IDENTITY.to_cols_array_2d(); 64];
             for (k, m) in actor.mats_scratch.iter().enumerate() {
                 bone_arr[k] = m.to_cols_array_2d();
@@ -1060,11 +1135,13 @@ impl AetheriaEngineApp {
                 &SkinUniforms {
                     model: model.to_cols_array_2d(),
                     tint: if ai == 0 && attack_timer > 0.0 {
-                        [1.22, 1.05, 0.88, 1.0]
+                        [1.18, 1.02, 0.84, 1.0]
+                    } else if ai == 0 && equipped {
+                        [1.04, 1.00, 0.94, 1.0]
                     } else {
-                        [1.04, 1.02, 1.0, 1.0]
+                        [0.92, 0.90, 0.86, 1.0]
                     },
-                    mat: [0.76, 0.04, 0.44, 0.0],
+                    mat: [0.76, 0.04, if ai == 0 && equipped { 0.56 } else { 0.42 }, 0.0],
                     bones: bone_arr,
                 },
             );
@@ -1090,12 +1167,9 @@ impl AetheriaEngineApp {
         }
         self.dyn_res.update(dt * 1000.0, dt);
 
-        // Fixed-timestep physics accumulator (1/60s, max 4 substeps)
+        // Fixed-timestep physics accumulator (1/60s, max 4 substeps — NO steps.max(1) so 120Hz phones run at exact 1x speed!)
         let (steps, _alpha) = self.fixed_step.accumulate(dt);
-        let mut hero_clip = "idle";
-        let mut sprinting = false;
-
-        for _ in 0..steps.max(1) {
+        for _ in 0..steps {
             let fdt = self.fixed_step.step_sec;
             if self.input.key_q {
                 self.day.set_hours(self.day.hours - fdt * 2.2);
@@ -1111,36 +1185,56 @@ impl AetheriaEngineApp {
                 let to_b = self.boss_pos - self.player_pos;
                 self.cam_yaw = yaw_for_neg_z_forward(Vec3::new(to_b.x, 0.0, to_b.z).normalize_or(Vec3::NEG_Z));
             } else {
-                self.cam_yaw -= look.x * 0.0055;
+                self.cam_yaw -= look.x * 0.0052;
             }
-            self.cam_pitch = (self.cam_pitch + look.y * 0.0042).clamp(-0.08, 0.92);
+            self.cam_pitch = (self.cam_pitch + look.y * 0.0040).clamp(-0.08, 0.92);
 
             let cam_fwd = Vec3::new(-self.cam_yaw.sin(), 0.0, -self.cam_yaw.cos());
             let cam_right = Vec3::new(self.cam_yaw.cos(), 0.0, -self.cam_yaw.sin());
-            let wish = cam_fwd * self.input.move_axis.y + cam_right * self.input.move_axis.x;
+            let wish_raw = cam_fwd * self.input.move_axis.y + cam_right * self.input.move_axis.x;
+            let stick_mag = wish_raw.length().clamp(0.0, 1.0);
+            let wish_dir = if stick_mag > 0.04 { wish_raw / stick_mag } else { Vec3::ZERO };
 
-            sprinting = (self.input.sprint || self.sprint_toggle) && wish.length_squared() > 0.05 && self.stamina > 0.04;
-            if sprinting {
-                self.stamina = (self.stamina - fdt * 0.16).max(0.0);
+            let ground_y_pre = height_at(self.player_pos.x, self.player_pos.z).max(WATER_Y + 0.02);
+            let grounded = (self.player_pos.y - ground_y_pre).abs() < 0.28;
+            let in_water = self.player_pos.y < WATER_Y + 0.22;
+
+            let sprinting_step = (self.input.sprint || self.sprint_toggle)
+                && stick_mag > 0.15
+                && !in_water
+                && self.stamina > 0.04;
+            if sprinting_step {
+                self.stamina = (self.stamina - fdt * 0.17).max(0.0);
             } else {
                 self.stamina = (self.stamina + fdt * 0.22).min(1.0);
             }
+
+            // Original Aetheria: Twin Worlds speeds: 3.1 m/s walk, 6.7 m/s sprint, 10.5 m/s dodge
+            let max_speed = if sprinting_step { 6.7 } else { 3.1 } * if in_water { 0.48 } else { 1.0 };
+            let mut target_vel = wish_dir * (max_speed * stick_mag);
             if self.dodge_timer > 0.0 {
                 self.dodge_timer = (self.dodge_timer - fdt).max(0.0);
-                let dir = if wish.length_squared() > 0.01 { wish.normalize() } else { Quat::from_rotation_y(self.player_yaw) * Vec3::NEG_Z };
-                self.player_pos += dir * 20.0 * fdt;
+                let ddir = if stick_mag > 0.05 { wish_dir } else { Quat::from_rotation_y(self.player_yaw) * Vec3::NEG_Z };
+                target_vel = ddir * 10.5;
             }
-            if wish.length_squared() > 0.001 {
-                let dir = wish.normalize();
-                let speed = if sprinting { 12.0 } else { 6.2 };
-                self.player_pos += dir * speed * fdt;
-                let target_yaw = yaw_for_neg_z_forward(dir);
+            let accel = if grounded {
+                if stick_mag > 0.05 { 11.0 } else { 14.0 }
+            } else {
+                3.2
+            };
+            self.player_vel = self.player_vel.lerp(target_vel, (accel * fdt).clamp(0.0, 1.0));
+            if self.player_vel.length_squared() < 0.0004 && stick_mag <= 0.04 {
+                self.player_vel = Vec3::ZERO;
+            }
+            self.player_pos += self.player_vel * fdt;
+
+            if stick_mag > 0.06 {
+                let target_yaw = yaw_for_neg_z_forward(wish_dir);
                 let mut diff = (target_yaw - self.player_yaw).rem_euclid(std::f32::consts::TAU);
                 if diff > std::f32::consts::PI {
                     diff -= std::f32::consts::TAU;
                 }
-                self.player_yaw += diff * (10.5 * fdt).min(1.0);
-                hero_clip = if sprinting { "run" } else { "walk" };
+                self.player_yaw += diff * (8.5 * fdt).min(1.0);
             }
 
             if let Some(world) = &self.world {
@@ -1150,14 +1244,17 @@ impl AetheriaEngineApp {
             }
 
             let ground_y = height_at(self.player_pos.x, self.player_pos.z).max(WATER_Y + 0.02);
-            if self.input.consume_jump() && (self.player_pos.y - ground_y).abs() < 0.28 {
-                self.player_vel_y = 7.8;
+            if self.input.consume_jump() && grounded {
+                self.player_vel_y = 7.4;
             }
             if self.input.consume_attack() {
                 self.trigger_attack(false);
             }
             if self.attack_timer > 0.0 {
                 self.attack_timer = (self.attack_timer - fdt).max(0.0);
+            }
+            if self.emote_timer > 0.0 {
+                self.emote_timer = (self.emote_timer - fdt).max(0.0);
             }
             self.player_vel_y -= 19.6 * fdt;
             self.player_pos.y += self.player_vel_y * fdt;
@@ -1173,6 +1270,15 @@ impl AetheriaEngineApp {
                 }
             }
         }
+        let hero_speed = Vec2::new(self.player_vel.x, self.player_vel.z).length();
+        let sprinting = hero_speed > 4.2 && (self.input.sprint || self.sprint_toggle);
+        let hero_clip = if hero_speed > 4.2 {
+            "run"
+        } else if hero_speed > 0.25 {
+            "walk"
+        } else {
+            "idle"
+        };
 
         if let Some(node) = self.scene.get_mut(self.hero_node) {
             node.transform.set_position(self.player_pos);
@@ -1215,7 +1321,10 @@ impl AetheriaEngineApp {
             self.player_pos,
             self.player_yaw,
             hero_clip,
+            hero_speed,
             self.attack_timer,
+            self.emote_timer,
+            self.equipped,
             dt,
             elapsed,
             self.quality,
@@ -1246,6 +1355,8 @@ impl AetheriaEngineApp {
                 locked_on: self.locked_on,
                 sprinting,
                 blocking: self.blocking,
+                equipped: self.equipped,
+                emote_active: self.emote_timer > 0.0,
                 attack_flash: self.attack_timer,
                 fps: self.fps_display,
             },
@@ -1453,7 +1564,10 @@ pub fn capture_proof_pack(out_dir: &str) -> Result<(), String> {
             app.player_pos,
             app.player_yaw,
             hero_clip,
+            if hero_clip == "walk" { 3.1 } else { 0.0 },
             app.attack_timer,
+            app.emote_timer,
+            app.equipped,
             0.22,
             elapsed,
             app.quality,
@@ -1485,6 +1599,8 @@ pub fn capture_proof_pack(out_dir: &str) -> Result<(), String> {
                     locked_on: app.locked_on,
                     sprinting: app.sprint_toggle,
                     blocking: app.blocking,
+                    equipped: app.equipped,
+                    emote_active: app.emote_timer > 0.0,
                     attack_flash: app.attack_timer,
                     fps: 0.0,
                 },

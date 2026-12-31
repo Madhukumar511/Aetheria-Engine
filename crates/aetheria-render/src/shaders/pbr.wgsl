@@ -157,13 +157,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let metal = clamp(in.mat.y, 0.0, 1.0);
     let rim_str = in.mat.z;
 
-    let albedo = texel.rgb * in.color;
+    let is_foliage = in.mat.w > 0.001 || cutoff > 0.001;
+    var grass_tint = vec3<f32>(1.0);
+    if (is_foliage) {
+        let tip = clamp(1.0 - in.uv.y, 0.0, 1.0);
+        // Cool deep blue-green grass bases fading into sunlit golden-wheat tips!
+        grass_tint = mix(vec3<f32>(0.50, 0.62, 0.68), vec3<f32>(1.14, 1.02, 0.74), smoothstep(0.10, 0.92, tip));
+    }
+    let albedo = texel.rgb * in.color * grass_tint;
     let n_dot_l = max(dot(n, l), 0.0);
     let n_dot_v = max(dot(n, v), 0.001);
     let n_dot_h = max(dot(n, h), 0.0);
     let shadow = sample_shadow_pcf(in.light_pos, n_dot_l);
 
-    let is_foliage = in.mat.w > 0.001 || cutoff > 0.001;
     let wrap = select(0.0, 0.36, is_foliage);
     let diff_term = max((dot(n, l) + wrap) / (1.0 + wrap), 0.0);
     let back_scatter = select(0.0, pow(max(dot(v, -l), 0.0), 2.8) * 0.48, is_foliage);
@@ -177,16 +183,24 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let direct_rad = u.light_color.rgb * u.light_color.w;
     let diffuse_albedo = albedo * (1.0 - metal);
     let direct = (diffuse_albedo * diff_term + spec * 0.48) * direct_rad * shadow
-        + albedo * u.light_color.rgb * back_scatter * (0.38 + 0.62 * shadow);
+        + albedo * u.light_color.rgb * back_scatter * (0.34 + 0.66 * shadow);
 
     let hemi_mix = n.y * 0.5 + 0.5;
-    let hemi_col = mix(u.ground_bounce.rgb, mix(u.sky_horizon.rgb, u.sky_top.rgb, 0.45), hemi_mix);
-    let ambient = albedo * hemi_col * u.ground_bounce.w;
+    let hemi_col = mix(u.ground_bounce.rgb, mix(u.sky_horizon.rgb, u.sky_top.rgb, 0.48), hemi_mix);
+    let ambient = albedo * hemi_col * u.ground_bounce.w * 0.90;
 
     let rim = pow(1.0 - n_dot_v, 3.0) * rim_str * (0.32 + 0.68 * max(dot(v, -l), 0.0));
     let rim_col = mix(u.sky_horizon.rgb, u.light_color.rgb, 0.58) * rim * (0.30 + 0.70 * shadow);
 
-    var color = ambient + direct + rim_col + mat_u.params.yzw;
+    // Analytical sky/horizon/sun environment reflection (zero cubemap hitch)
+    let r_vec = reflect(-v, n);
+    let r_sky = mix(u.sky_horizon.rgb, u.sky_top.rgb, pow(clamp(r_vec.y, 0.0, 1.0), 0.55));
+    let r_env = mix(u.ground_bounce.rgb, r_sky, smoothstep(-0.12, 0.14, r_vec.y))
+        + u.light_color.rgb * pow(max(dot(r_vec, l), 0.0), mix(48.0, 6.0, rough)) * (1.0 - rough) * 0.55;
+    let env_str = (0.06 + metal * 0.58 + (1.0 - rough) * 0.24) * (0.45 + 0.55 * fresnel.r);
+    let env_refl = r_env * env_str * (0.35 + 0.65 * shadow);
+
+    var color = ambient + direct + rim_col + env_refl + mat_u.params.yzw;
 
     let dist = length(u.camera_pos.xyz - in.world_pos);
     let d_fog = dist * u.fog_color.w;
@@ -195,6 +209,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sun_scatter = pow(max(dot(-v, l), 0.0), 5.0) * 0.42 * u.sky_horizon.w;
     let fog_col = mix(u.fog_color.rgb, u.light_color.rgb, clamp(sun_scatter, 0.0, 0.55));
     color = mix(color, fog_col, fog_amt);
+
+    // Teal-shadow / warm-highlight split color grade (from uploaded dboss shader)
+    let lum = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
+    color *= mix(vec3<f32>(0.92, 1.03, 1.08), vec3<f32>(1.06, 1.0, 0.92), smoothstep(0.04, 0.85, lum));
 
     let mapped = aces_tonemap(color * u.params.x);
     return vec4<f32>(mapped, 1.0);
