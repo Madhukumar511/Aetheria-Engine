@@ -16,7 +16,10 @@ Source: [Poly Haven](https://polyhaven.com/textures) — **CC0 1.0 Universal (Pu
 ## Foliage Texture & GLB Models
 Copied from the original `Aetheria-Twin-Worlds` repository (read-only reference).
 - `game_assets/textures/grass_tuft.png` — 1024×1024 RGBA grass tuft card (origin: `Aetheria-Twin-Worlds/assets/textures/grass_tuft.png`; license metadata not specified in source repo — verify before commercial/public release).
-- `game_assets/models/wade-rigged.glb` — 58-bone rigged protagonist, embedded textures resized to `1024×1024` (origin: `Aetheria-Twin-Worlds`).
+- `game_assets/models/wade-hero-apose.glb` — A-pose protagonist (`1024×1024` JPEG textures, rigged to 49 bones at runtime via `rig49.rs`; replaces deleted `wade-rigged.glb`; origin: `Aetheria-Twin-Worlds@6611f04`).
+- `game_assets/models/lava-golem-apose.glb` — A-pose lava golem (`1024×1024` JPEG textures, rigged to 49 bones at runtime via `rig49.rs`; origin: `Aetheria-Twin-Worlds@6611f04`).
+- `game_assets/models/frost-wyvern-apose.glb` — A-pose frost wyvern (`1024×1024` JPEG textures, rigged to 49 bones at runtime via `rig49.rs`; origin: `Aetheria-Twin-Worlds@6611f04`).
+- `game_assets/models/swamp-brute-apose.glb` — A-pose swamp brute (`1024×1024` JPEG textures, rigged to 49 bones at runtime via `rig49.rs`; origin: `Aetheria-Twin-Worlds@6611f04`).
 - `game_assets/models/boss.glb` — colossus boss, unused quantized `TANGENT` stripped, embedded textures resized to `1024×1024` (origin: `Aetheria-Twin-Worlds`).
 - `game_assets/models/horse.glb` — horse, unused quantized `TANGENT` stripped, embedded textures resized to `1024×1024` (origin: `Aetheria-Twin-Worlds`).
 - `game_assets/models/nova.glb` — companion NPC (`1024×1024` textures, origin: `Aetheria-Twin-Worlds`).

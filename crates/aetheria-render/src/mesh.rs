@@ -315,5 +315,9 @@ pub struct DrawBatch {
 pub struct SkinnedBatch {
     pub mesh: GpuMesh,
     pub material_bg: wgpu::BindGroup,
+    pub skin_buf: wgpu::Buffer,
+    pub skin_bg: wgpu::BindGroup,
     pub double_sided: bool,
+    pub cast_shadow: bool,
+    pub visible: bool,
 }

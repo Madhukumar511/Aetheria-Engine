@@ -339,4 +339,58 @@ impl HudBuilder {
             self.push_text_centered(bx, by, label, txt_px, if active { [1.0, 0.94, 0.72, 1.0] } else { ivory });
         }
     }
+
+    /// Toggleable performance budget debug overlay (off by default in release builds; F3 on desktop).
+    pub fn build_debug_overlay(&mut self, d: &DebugOverlay) {
+        let sc = (self.height / 540.0).clamp(0.78, 1.85);
+        let panel_w = 248.0 * sc;
+        let panel_h = 122.0 * sc;
+        let cx = 16.0 * sc + panel_w * 0.5;
+        let cy = 114.0 * sc + panel_h * 0.5;
+        self.push_shape(cx, cy, panel_w, panel_h, [0.02, 0.03, 0.05, 0.88], 0.08, 0.0);
+        self.push_shape(cx, cy, panel_w, panel_h, [0.34, 0.90, 0.58, 0.45], 0.08, 0.02);
+
+        let lx = 24.0 * sc;
+        let px = 1.68 * sc;
+        let ok = [0.36, 0.94, 0.58, 0.98];
+        let warn = [0.98, 0.76, 0.28, 0.98];
+        let bad = [0.98, 0.36, 0.30, 0.98];
+        let ivory = [0.96, 0.94, 0.88, 0.96];
+
+        let dc_col = if d.total_draw_calls <= 200 { ok } else { bad };
+        let tri_col = if d.visible_triangles <= 1_000_000 { ok } else { warn };
+        let gpu_txt = match d.gpu_ms {
+            Some(ms) => format!("GPU {:.1}MS", ms),
+            None => "GPU N/A".to_string(),
+        };
+
+        self.push_text_left(lx, 128.0 * sc, &format!("PERF {}", d.preset_label), px, [0.95, 0.78, 0.40, 0.98]);
+        self.push_text_left(lx, 144.0 * sc, &format!("FPS {} CPU {:.1}MS", d.fps.round() as i32, d.cpu_ms), px, ivory);
+        self.push_text_left(lx, 160.0 * sc, &gpu_txt, px, ivory);
+        self.push_text_left(
+            lx,
+            176.0 * sc,
+            &format!("DC M:{} S:{} H:{} T:{}", d.main_draw_calls, d.shadow_draw_calls, d.hud_draw_calls, d.total_draw_calls),
+            px,
+            dc_col,
+        );
+        self.push_text_left(lx, 192.0 * sc, &format!("TRIS {}K", d.visible_triangles / 1000), px, tri_col);
+        self.push_text_left(lx, 208.0 * sc, &format!("GRASS {}", d.grass_instances), px, ivory);
+        self.push_text_left(lx, 224.0 * sc, &format!("SCALE {:.2}", d.render_scale), px, ivory);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DebugOverlay {
+    pub preset_label: &'static str,
+    pub fps: f32,
+    pub cpu_ms: f32,
+    pub gpu_ms: Option<f32>,
+    pub main_draw_calls: u32,
+    pub shadow_draw_calls: u32,
+    pub hud_draw_calls: u32,
+    pub total_draw_calls: u32,
+    pub visible_triangles: u64,
+    pub grass_instances: u32,
+    pub render_scale: f32,
 }

@@ -391,6 +391,41 @@ pub fn model_xz_half_extents(model: &LoadedModel) -> (f32, f32) {
     (((max_x - min_x) * 0.5).max(0.25), ((max_z - min_z) * 0.5).max(0.25))
 }
 
+/// Collapse untextured primitives sharing `(double_sided, alpha_cutoff, emissive)` into single draw calls.
+/// Vertex colors already hold each primitive's baked `base_color_factor`, so appearance is preserved identically.
+pub fn merge_same_material_primitives(model: &mut LoadedModel) {
+    let mut groups: Vec<(bool, u32, [u32; 3], usize)> = Vec::new();
+    let mut merged: Vec<LoadedPrimitive> = Vec::with_capacity(model.primitives.len());
+
+    for prim in model.primitives.drain(..) {
+        if prim.albedo_texture.is_some() {
+            merged.push(prim);
+            continue;
+        }
+        let key = (
+            prim.double_sided,
+            prim.alpha_cutoff.to_bits(),
+            [
+                prim.emissive[0].to_bits(),
+                prim.emissive[1].to_bits(),
+                prim.emissive[2].to_bits(),
+            ],
+        );
+        if let Some(&(_, _, _, dst_idx)) = groups.iter().find(|g| (g.0, g.1, g.2) == key) {
+            let dst = &mut merged[dst_idx];
+            let base = dst.mesh.vertices.len() as u32;
+            dst.mesh.vertices.extend(prim.mesh.vertices);
+            dst.mesh.indices.extend(prim.mesh.indices.into_iter().map(|i| i + base));
+        } else {
+            let idx = merged.len();
+            groups.push((key.0, key.1, key.2, idx));
+            merged.push(prim);
+        }
+    }
+
+    model.primitives = merged;
+}
+
 /// Load a rigged glTF 2.0 / GLB character with bones, inverse bind matrices, and animation clips.
 pub fn load_glb_skinned(bytes: &[u8]) -> Result<LoadedSkinnedModel, String> {
     let gltf = Gltf::from_slice(bytes).map_err(|e| format!("glTF parse error: {e}"))?;
@@ -554,15 +589,19 @@ mod tests {
     #[test]
     fn real_game_glbs_load_cleanly() {
         let base = concat!(env!("CARGO_MANIFEST_DIR"), "/../../game_assets/models");
-        let wade_bytes = std::fs::read(format!("{base}/wade-rigged.glb")).expect("read wade-rigged");
-        let wade = load_glb_skinned(&wade_bytes).expect("parse wade-rigged");
-        assert!(wade.skin.joint_nodes.len() <= 64);
-        assert!(wade.skin.clips.contains_key("idle"));
-        assert!(wade.skin.clips.contains_key("walk"));
-        assert!(wade.skin.clips.contains_key("run"));
-        assert!(!wade.primitives.is_empty());
-
-        for name in ["boss.glb", "horse.glb", "nova.glb", "tree-oak.glb", "tree-pine.glb", "cabin.glb"] {
+        for name in [
+            "wade-hero-apose.glb",
+            "lava-golem-apose.glb",
+            "frost-wyvern-apose.glb",
+            "swamp-brute-apose.glb",
+            "boss.glb",
+            "horse.glb",
+            "nova.glb",
+            "tree-oak.glb",
+            "tree-pine.glb",
+            "hero-oak.glb",
+            "cabin.glb",
+        ] {
             let b = std::fs::read(format!("{base}/{name}")).expect(name);
             let m = load_glb_bytes(&b).expect(name);
             assert!(!m.primitives.is_empty(), "{name} had no primitives");

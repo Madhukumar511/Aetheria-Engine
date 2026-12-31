@@ -16,9 +16,13 @@ const MAX_HUD_VERTS: usize = 16384;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RenderStats {
-    pub draw_calls: u32,
-    pub triangles: u64,
+    pub main_draw_calls: u32,
     pub shadow_draw_calls: u32,
+    pub hud_draw_calls: u32,
+    pub total_draw_calls: u32,
+    pub visible_triangles: u64,
+    pub shadow_casters: u32,
+    pub gpu_ms: Option<f32>,
 }
 
 #[derive(Debug)]
@@ -49,6 +53,7 @@ pub struct Renderer {
     pub size: (u32, u32),
     pub last_stats: RenderStats,
     pub crush_zones: [GrassCrushZone; 4],
+    pub shadow_extent: f32,
 
     depth_view: wgpu::TextureView,
     shadow_view: wgpu::TextureView,
@@ -58,6 +63,7 @@ pub struct Renderer {
     shadow_bg: wgpu::BindGroup,
     material_bgl: wgpu::BindGroupLayout,
     terrain_bgl: wgpu::BindGroupLayout,
+    skin_bgl: wgpu::BindGroupLayout,
     linear_sampler: wgpu::Sampler,
     white_tex_view: wgpu::TextureView,
 
@@ -870,6 +876,7 @@ impl Renderer {
             size: (width, height),
             last_stats: RenderStats::default(),
             crush_zones: [GrassCrushZone::default(); 4],
+            shadow_extent: 56.0,
             depth_view,
             shadow_view,
             global_buf,
@@ -877,6 +884,7 @@ impl Renderer {
             shadow_bg,
             material_bgl,
             terrain_bgl,
+            skin_bgl,
             linear_sampler,
             white_tex_view,
             skin_buf,
@@ -1036,11 +1044,32 @@ impl Renderer {
     }
 
     pub fn create_skinned_batch(&self, label: &str, prim: &SkinnedPrimitive) -> SkinnedBatch {
+        let skin_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(&format!("{label}_skin_u")),
+            contents: bytemuck::bytes_of(&SkinUniforms::default()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let skin_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(&format!("{label}_skin_bg")),
+            layout: &self.skin_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: skin_buf.as_entire_binding(),
+            }],
+        });
         SkinnedBatch {
             mesh: GpuMesh::from_skinned(&self.device, label, &prim.vertices, &prim.indices),
             material_bg: self.create_material_bg(label, prim.albedo_texture.as_ref(), 0.0, [0.0; 3]),
+            skin_buf,
+            skin_bg,
             double_sided: prim.double_sided,
+            cast_shadow: true,
+            visible: true,
         }
+    }
+
+    pub fn update_skinned_batch(&self, sb: &SkinnedBatch, skin: &SkinUniforms) {
+        self.queue.write_buffer(&sb.skin_buf, 0, bytemuck::bytes_of(skin));
     }
 
     pub fn update_skin_uniforms(&self, skin: &SkinUniforms) {
@@ -1055,8 +1084,7 @@ impl Renderer {
         self.hud_vert_count = n as u32;
     }
 
-    fn compute_light_vp(focus: Vec3, light_dir: Vec3) -> Mat4 {
-        let extent = 86.0_f32;
+    fn compute_light_vp(focus: Vec3, light_dir: Vec3, extent: f32) -> Mat4 {
         let texel_world = (extent * 2.0) / SHADOW_MAP_SIZE as f32;
         let l = light_dir.normalize();
         let up = if l.y.abs() > 0.96 { Vec3::Z } else { Vec3::Y };
@@ -1088,7 +1116,7 @@ impl Renderer {
     ) -> RenderStats {
         let vp = camera.view_proj();
         let inv_vp = vp.inverse();
-        let light_vp = Self::compute_light_vp(focus, lighting.light_dir);
+        let light_vp = Self::compute_light_vp(focus, lighting.light_dir, self.shadow_extent);
 
         let globals = GlobalUniforms {
             view_proj: vp.to_cols_array_2d(),
@@ -1126,7 +1154,7 @@ impl Renderer {
 
         let mut stats = RenderStats::default();
 
-        // Pass 1: 2048px Directional Shadow Depth Pass
+        // Pass 1: Tight Directional Shadow Depth Pass (near/important casters only — zero grass!)
         {
             let mut sp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shadow_pass"),
@@ -1162,16 +1190,21 @@ impl Renderer {
                 sp.set_index_buffer(batch.mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
                 sp.draw_indexed(0..batch.mesh.index_count, 0, 0..batch.instances.count);
                 stats.shadow_draw_calls += 1;
+                stats.shadow_casters += batch.instances.count;
             }
             if !skinned_batches.is_empty() {
                 sp.set_pipeline(&self.shadow_skinned_pipe);
                 sp.set_bind_group(0, &self.global_bg, &[]);
-                sp.set_bind_group(1, &self.skin_bg, &[]);
                 for sb in skinned_batches {
+                    if !sb.visible || !sb.cast_shadow {
+                        continue;
+                    }
+                    sp.set_bind_group(1, &sb.skin_bg, &[]);
                     sp.set_vertex_buffer(0, sb.mesh.vertex_buf.slice(..));
                     sp.set_index_buffer(sb.mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
                     sp.draw_indexed(0..sb.mesh.index_count, 0, 0..1);
                     stats.shadow_draw_calls += 1;
+                    stats.shadow_casters += 1;
                 }
             }
         }
@@ -1209,8 +1242,8 @@ impl Renderer {
             rp.set_pipeline(&self.sky_pipe);
             rp.set_bind_group(0, &self.global_bg, &[]);
             rp.draw(0..3, 0..1);
-            stats.draw_calls += 1;
-            stats.triangles += 1;
+            stats.main_draw_calls += 1;
+            stats.visible_triangles += 1;
 
             // Terrain
             rp.set_pipeline(&self.terrain_pipe);
@@ -1221,8 +1254,8 @@ impl Renderer {
             rp.set_vertex_buffer(1, terrain_batch.instances.buffer.slice(..));
             rp.set_index_buffer(terrain_batch.mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
             rp.draw_indexed(0..terrain_batch.mesh.index_count, 0, 0..1);
-            stats.draw_calls += 1;
-            stats.triangles += (terrain_batch.mesh.index_count / 3) as u64;
+            stats.main_draw_calls += 1;
+            stats.visible_triangles += (terrain_batch.mesh.index_count / 3) as u64;
 
             // Opaque + alpha-cutout instanced meshes
             rp.set_bind_group(0, &self.global_bg, &[]);
@@ -1241,23 +1274,26 @@ impl Renderer {
                 rp.set_vertex_buffer(1, batch.instances.buffer.slice(..));
                 rp.set_index_buffer(batch.mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
                 rp.draw_indexed(0..batch.mesh.index_count, 0, 0..batch.instances.count);
-                stats.draw_calls += 1;
-                stats.triangles += (batch.mesh.index_count / 3) as u64 * batch.instances.count as u64;
+                stats.main_draw_calls += 1;
+                stats.visible_triangles += (batch.mesh.index_count / 3) as u64 * batch.instances.count as u64;
             }
 
-            // Rigged Wade
+            // Rigged 49-bone characters (new Wade + Lava Golem + Frost Wyvern + Swamp Brute)
             if !skinned_batches.is_empty() {
                 rp.set_pipeline(&self.skinned_pbr_pipe);
                 rp.set_bind_group(0, &self.global_bg, &[]);
                 rp.set_bind_group(1, &self.shadow_bg, &[]);
-                rp.set_bind_group(3, &self.skin_bg, &[]);
                 for sb in skinned_batches {
+                    if !sb.visible {
+                        continue;
+                    }
                     rp.set_bind_group(2, &sb.material_bg, &[]);
+                    rp.set_bind_group(3, &sb.skin_bg, &[]);
                     rp.set_vertex_buffer(0, sb.mesh.vertex_buf.slice(..));
                     rp.set_index_buffer(sb.mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
                     rp.draw_indexed(0..sb.mesh.index_count, 0, 0..1);
-                    stats.draw_calls += 1;
-                    stats.triangles += (sb.mesh.index_count / 3) as u64;
+                    stats.main_draw_calls += 1;
+                    stats.visible_triangles += (sb.mesh.index_count / 3) as u64;
                 }
             }
 
@@ -1270,8 +1306,8 @@ impl Renderer {
                 rp.set_vertex_buffer(1, water_batch.instances.buffer.slice(..));
                 rp.set_index_buffer(water_batch.mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
                 rp.draw_indexed(0..water_batch.mesh.index_count, 0, 0..water_batch.instances.count);
-                stats.draw_calls += 1;
-                stats.triangles += (water_batch.mesh.index_count / 3) as u64 * water_batch.instances.count as u64;
+                stats.main_draw_calls += 1;
+                stats.visible_triangles += (water_batch.mesh.index_count / 3) as u64 * water_batch.instances.count as u64;
             }
 
             // Volumetric Fresnel light shafts
@@ -1282,27 +1318,28 @@ impl Renderer {
                 rp.set_vertex_buffer(1, shaft_batch.instances.buffer.slice(..));
                 rp.set_index_buffer(shaft_batch.mesh.index_buf.slice(..), wgpu::IndexFormat::Uint32);
                 rp.draw_indexed(0..shaft_batch.mesh.index_count, 0, 0..shaft_batch.instances.count);
-                stats.draw_calls += 1;
-                stats.triangles += (shaft_batch.mesh.index_count / 3) as u64 * shaft_batch.instances.count as u64;
+                stats.main_draw_calls += 1;
+                stats.visible_triangles += (shaft_batch.mesh.index_count / 3) as u64 * shaft_batch.instances.count as u64;
             }
 
             // Atmospheric sun bloom & optical lens reflection flare
             rp.set_pipeline(&self.lens_flare_pipe);
             rp.set_bind_group(0, &self.global_bg, &[]);
             rp.draw(0..3, 0..1);
-            stats.draw_calls += 1;
-            stats.triangles += 1;
+            stats.main_draw_calls += 1;
+            stats.visible_triangles += 1;
 
             // Zero-WebView Native GPU HUD
             if self.hud_vert_count > 0 {
                 rp.set_pipeline(&self.hud_pipe);
                 rp.set_vertex_buffer(0, self.hud_vb.slice(..));
                 rp.draw(0..self.hud_vert_count, 0..1);
-                stats.draw_calls += 1;
-                stats.triangles += (self.hud_vert_count / 3) as u64;
+                stats.hud_draw_calls += 1;
+                stats.visible_triangles += (self.hud_vert_count / 3) as u64;
             }
         }
 
+        stats.total_draw_calls = stats.main_draw_calls + stats.shadow_draw_calls + stats.hud_draw_calls;
         self.last_stats = stats;
         stats
     }

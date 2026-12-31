@@ -13,9 +13,9 @@ A custom **Rust + `wgpu` (Vulkan / GLES3)** native 3D game engine built for lean
 
 ## Asset Size Summary
 
-- **`game_assets/models/`:** `22.23 MB` (22 GLBs; `boss.glb`, `horse.glb`, and `wade-rigged.glb` textures downscaled to `1024×1024`; `oak-leaves` embedded into `hero-oak.glb`)
+- **`game_assets/models/`:** `24.22 MB` (25 GLBs; `wade-hero-apose.glb`, `lava-golem-apose.glb`, `frost-wyvern-apose.glb`, and `swamp-brute-apose.glb` replace deleted `wade-rigged.glb`, all `1024×1024` JPEG textures rigged to 49 bones)
 - **`game_assets/textures/`:** `5.94 MB` (5 Poly Haven 2K terrain albedos + `grass_tuft.png` 1024×1024 RGBA)
-- **Total `game_assets/`:** **`28.17 MB`** (`29,542,495 bytes`, zero SHA256 duplicates; see [`ATTRIBUTION.md`](ATTRIBUTION.md))
+- **Total `game_assets/`:** **`30.16 MB`** (`31,628,239 bytes`, zero SHA256 duplicates; see [`ATTRIBUTION.md`](ATTRIBUTION.md) and [`docs/performance.md`](docs/performance.md))
 
 ## Build & Run Commands
 
@@ -39,15 +39,15 @@ rustup target add aarch64-linux-android
 ```
 
 ## Controls
-- **Desktop:** `WASD` / Arrows move, `Shift` sprint, `Space` jump, `F` light attack, `G` heavy attack, `L` lock-on boss, `R` reset, `T` cycle time mood, `Q`/`E` scrub 24h clock, mouse drag orbit camera.
-- **Android touch:** Left drag joystick, right drag orbit camera, top-right clock pill cycles time mood, right cluster buttons: `ATK`, `RUN`, `JUMP`, `DODGE`, `BLOCK`, `HEAVY`, `RESET`, `LOCK`.
+- **Desktop:** `WASD` / Arrows move, `Shift` sprint, `Space` jump, `F` light attack, `G` heavy attack, `L` lock-on boss, `R` reset, `T` cycle time mood, `Q`/`E` scrub 24h clock, `F3` toggle perf overlay (OFF by default), `F4` cycle quality preset (`LOW`/`MED`/`HIGH`), mouse drag orbit camera.
+- **Android touch:** Left drag joystick, right drag orbit camera, top-right clock pill cycles time mood, tap FPS badge to toggle perf overlay, right cluster buttons: `ATK`, `RUN`, `JUMP`, `DODGE`, `BLOCK`, `HEAVY`, `RESET`, `LOCK`.
 
-## Known Issues
-- Real-phone Android GPU performance (average FPS, 1% low, RAM over 5 minutes) is **UNVERIFIED** (no physical Android device in this environment).
-- Total drawn triangles (`~1.22M` with `6,800` grass tufts + 124 high-poly trees) and `168` draw calls (`160` shadow calls) have not yet been LOD-trimmed or frustum-culled for mid-range mobile GPUs.
-- Barn door X-brace and house siding show minor coplanar Z-fighting stripes from source GLB geometry.
-- Water surface uses sine-wave ripples that produce subtle parallel banding at grazing angles.
+## Performance & Known Issues
+- Reference meadow scene (`Medium` preset, `docs/performance.md`): **`185` total draw calls** (`103` main + `81` shadow + `1` HUD), **`328,246` visible triangles**, **`1,567` grass tufts** in 1 draw call, **`1,818 ms`** desktop load time.
+- **Real-phone Android performance (FPS, 1% low, peak RAM over 5 min, load time) is UNVERIFIED** (no physical Android phone in this environment).
+- GPU texture compression (KTX2 / ASTC / ETC2 for 2K terrain textures) and `TIMESTAMP_QUERY` GPU ms readout are not yet enabled (**FAIL** in [`docs/performance.md`](docs/performance.md)).
+- Barn door X-brace and house siding show minor coplanar Z-fighting stripes from source GLB geometry; water uses sine-wave ripples that band at grazing angles.
 - `EMOTE`, `EQUIP`, and `TALK/USE` are not implemented and omitted from the active HUD button cluster.
-- No sword mesh is attached to Wade's hand bone yet; `aetheria-app` currently combines app bootstrapping and Aetheria game logic.
-- Audio, real skeletal cross-fade blending (currently snaps between `idle`/`walk`/`run`), and a playable driving vehicle are not yet wired into `aetheria-app` (the reusable `vehicle_grass_crush_zones` and `Obb` collider APIs are already built and unit-tested).
+- No sword mesh is attached to Wade's weapon bone yet; `aetheria-app` currently combines app bootstrapping and Aetheria game logic.
+- Audio, skeletal cross-fade blending (currently hard-switches clips), and a playable driving vehicle are not yet wired into `aetheria-app` (the reusable `vehicle_grass_crush_zones` and `Obb` collider APIs are already built and unit-tested).
 - Third-party model licenses for GLB files and `grass_tuft.png` need verification before any public release (see [`ATTRIBUTION.md`](ATTRIBUTION.md)).

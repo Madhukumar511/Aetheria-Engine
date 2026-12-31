@@ -2,7 +2,7 @@ pub mod hud;
 pub mod mesh;
 pub mod renderer;
 
-pub use hud::{HudBuilder, HudSnapshot, HudVertex};
+pub use hud::{DebugOverlay, HudBuilder, HudSnapshot, HudVertex};
 pub use mesh::{
     DrawBatch, GlobalUniforms, GpuMesh, InstanceBuffer, InstanceRaw, MaterialParams, SkinUniforms,
     SkinnedBatch,

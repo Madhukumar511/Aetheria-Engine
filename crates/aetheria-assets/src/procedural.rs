@@ -274,6 +274,49 @@ pub fn build_grass_card_tuft() -> RawMesh {
     m
 }
 
+/// Compact LOD1 stylized tree (~68 tris) used for mid-distance instanced forest rendering.
+pub fn build_tree_lod1(height: f32, crown_col: [f32; 4]) -> RawMesh {
+    let mut m = RawMesh::new();
+    let dark = [crown_col[0] * 0.58, crown_col[1] * 0.62, crown_col[2] * 0.56, 1.0];
+    let mid = [crown_col[0] * 0.74, crown_col[1] * 0.76, crown_col[2] * 0.70, 1.0];
+    m.add_cylinder(height * 0.036, height * 0.020, height * 0.48, -0.1, 5, [0.16, 0.11, 0.07, 1.0]);
+    m.add_cylinder(height * 0.24, height * 0.26, height * 0.22, height * 0.38, 6, dark);
+    m.add_cylinder(height * 0.25, height * 0.16, height * 0.24, height * 0.58, 6, mid);
+    m.add_cylinder(height * 0.16, height * 0.03, height * 0.20, height * 0.78, 5, mid);
+    m
+}
+
+/// Ultra-light crossed 2-card organic tree impostor (trunk + diamond/layered canopy, 12 tris) for far horizon forest.
+pub fn build_tree_impostor(height: f32, crown_col: [f32; 4]) -> RawMesh {
+    let mut m = RawMesh::new();
+    let shade = [crown_col[0] * 0.62, crown_col[1] * 0.66, crown_col[2] * 0.60, 1.0];
+    m.add_cylinder(height * 0.034, height * 0.020, height * 0.44, -0.1, 4, [0.15, 0.10, 0.07, 1.0]);
+    // Crossed tapered octahedral crown silhouettes instead of rectangular billboards
+    let w = height * 0.26;
+    for k in 0..2 {
+        let ang = k as f32 * std::f32::consts::FRAC_PI_2;
+        let rx = ang.cos() * w;
+        let rz = ang.sin() * w;
+        let bot = Vec3::new(0.0, height * 0.30, 0.0);
+        let mid_l = Vec3::new(-rx, height * 0.58, -rz);
+        let mid_r = Vec3::new(rx, height * 0.58, rz);
+        let top = Vec3::new(0.0, height * 0.94, 0.0);
+        m.push_quad_ccw(
+            bot,
+            mid_r,
+            top,
+            mid_l,
+            Vec3::Y,
+            [0.5, 1.0],
+            [1.0, 0.5],
+            [0.5, 0.0],
+            [0.0, 0.5],
+            shade,
+        );
+    }
+    m
+}
+
 pub fn build_rock() -> RawMesh {
     let mut m = RawMesh::new();
     m.add_cylinder(1.0, 0.65, 0.75, -0.1, 7, [0.34, 0.31, 0.27, 1.0]);
