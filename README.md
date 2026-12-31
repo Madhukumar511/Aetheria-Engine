@@ -1,12 +1,12 @@
 # Aetheria Engine
 
-A custom **Rust + `wgpu` (Vulkan / GLES3)** native 3D game engine inspired by Godot 4's best architectural ideas — built for ultra-smooth mobile frame rates, lean APK sizes, zero garbage-collection pauses, and zero WebView overhead.
+A custom **Rust + `wgpu` (Vulkan / GLES3)** native 3D game engine built for lean APK sizes, zero garbage-collection pauses, and zero WebView overhead.
 
 ## Workspace Architecture
 
 | Crate | Purpose |
 | --- | --- |
-| [`crates/aetheria-core`](crates/aetheria-core) | Godot-inspired generational `SceneTree`, dirty-flag `Transform3D` hierarchy (`-Z` forward), right-handed `Camera3D` + 6-plane `Frustum` culling, 24h `DayCycle` lighting moods, unified desktop/touch `InputState`, and deterministic valley terrain math. |
+| [`crates/aetheria-core`](crates/aetheria-core) | Generational `SceneTree`, dirty-flag `Transform3D` hierarchy (`-Z` forward), right-handed `Camera3D` + 6-plane `Frustum` culling, 24h `DayCycle` lighting moods, unified desktop/touch `InputState`, and deterministic valley terrain math. |
 | [`crates/aetheria-assets`](crates/aetheria-assets) | glTF 2.0 / GLB loader (`load_glb_bytes`) with embedded PNG/JPEG/WebP textures, plus procedural meshes with **verified CCW upward terrain winding** and `-Z` forward character orientation. |
 | [`crates/aetheria-render`](crates/aetheria-render) | `wgpu 24` renderer with 2048px texel-snapped 3×3 PCF directional shadows, procedural Rayleigh/Mie sky + FBM clouds + sun/moon/stars, PBR + backlit foliage + Fresnel rim sheen + aerial valley fog, Fresnel reflective water, additive 3D volumetric light shafts, and zero-WebView SDF GPU HUD. |
 | [`crates/aetheria-app`](crates/aetheria-app) | Shared `winit 0.30` app runner compiling to both a desktop binary (`aetheria-desktop`) and a pure native Android `NativeActivity` shared library (`libaetheria_app.so`). |

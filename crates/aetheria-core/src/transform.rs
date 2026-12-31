@@ -1,6 +1,6 @@
 use glam::{Mat4, Quat, Vec3};
 
-/// Local TRS transform with dirty-flag world matrix caching (Godot Node3D-style).
+/// Local TRS transform with dirty-flag world matrix caching.
 #[derive(Debug, Clone, Copy)]
 pub struct Transform3D {
     pub position: Vec3,

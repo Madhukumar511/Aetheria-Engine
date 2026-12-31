@@ -38,7 +38,7 @@ struct Slot {
     node: Option<Node>,
 }
 
-/// Godot-inspired Scene Tree using contiguous generational storage for cache locality.
+/// Hierarchical Scene Tree using contiguous generational storage for cache locality.
 pub struct SceneTree {
     slots: Vec<Slot>,
     free_list: Vec<u32>,

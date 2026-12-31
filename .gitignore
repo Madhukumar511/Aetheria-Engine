@@ -1,4 +1,6 @@
 /target
+target/
+.godot/
 /android/build
 *.apk
 *.aab

@@ -175,7 +175,7 @@ impl HudBuilder {
         }
     }
 
-    /// Full Aetheria Twin Worlds native GPU HUD matching the user's pre-Godot layout.
+    /// Full Aetheria Twin Worlds native GPU HUD matching the reference screenshot layout.
     pub fn build_full_hud(&mut self, input: &InputState, lighting: &LightingState, s: &HudSnapshot) {
         let w = self.width;
         let h = self.height;
