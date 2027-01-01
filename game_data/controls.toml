@@ -1,0 +1,11 @@
+# Twin-Worlds mapping + best-controls design, native implementation
+move = ["WASD", "Arrows", "FloatingJoystick"]
+sprint = ["Shift", "JoystickRim"]
+jump = ["Space", "JumpButton"]
+use_enter_dismount = ["E", "ContextualUseButton"]
+camera = ["MouseDragPointerId", "RightHalfTouchDrag"]
+joystick_deadzone = 0.12
+joystick_curve_exponent = 1.32
+gamepad_deadzone = 0.14
+vehicle_buttons = ["Gas", "BrakeReverse", "SteerLeft", "SteerRight", "Handbrake", "Exit"]
+settings = ["Sensitivity", "InvertY", "ButtonSize", "ButtonOpacity", "LeftHandedMirror"]

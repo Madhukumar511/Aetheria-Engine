@@ -1,0 +1,35 @@
+# Translated from Twin-Worlds physics.js/locomotion.js/car.js HEAD 155b42e
+[hero]
+walk_speed = 3.1
+sprint_speed = 6.7
+crouch_speed = 1.7
+swim_speed = 2.25
+swim_sprint_speed = 3.1
+water_speed_factor = 0.48
+collider_radius = 0.36
+capsule_radius = 0.42
+capsule_height = 1.76
+step_offset = 0.35
+max_slope_deg = 45.0
+jump_velocity = 7.7
+jump_buffer_s = 0.16
+coyote_s = 0.12
+[water]
+level = -0.22
+deep_ground_below = -0.32
+swim_ground_below = -1.05
+[horse]
+walk = 2.3
+trot = 5.6
+canter = 8.8
+gallop = 15.6
+collider_radius = 0.58
+collider_offsets = [-0.68, 0.68]
+[car]
+collider_half_width = 1.0
+collider_half_depth = 2.4
+grip_road = 8.5
+grip_offroad = 4.6
+grip_water = 2.2
+max_speed_min = 33.0
+max_speed_max = 44.0
