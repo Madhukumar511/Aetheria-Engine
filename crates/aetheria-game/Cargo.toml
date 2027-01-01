@@ -1,0 +1,10 @@
+[package]
+name = "aetheria-game"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glam.workspace = true
+aetheria-core.workspace = true
+aetheria-physics.workspace = true

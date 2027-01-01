@@ -5,6 +5,7 @@ members = [
     "crates/aetheria-assets",
     "crates/aetheria-physics",
     "crates/aetheria-render",
+    "crates/aetheria-game",
     "crates/aetheria-app",
 ]
 
@@ -27,6 +28,7 @@ aetheria-core = { path = "crates/aetheria-core" }
 aetheria-assets = { path = "crates/aetheria-assets" }
 aetheria-physics = { path = "crates/aetheria-physics" }
 aetheria-render = { path = "crates/aetheria-render" }
+aetheria-game = { path = "crates/aetheria-game" }
 
 [profile.release]
 opt-level = 3
