@@ -32,3 +32,8 @@ M3 Wade rigged clips + Rapier controller values, video walk/run/jump/collision c
 M4 bosses baked clips, arena, combat timings.
 M5 water/grass/atmosphere post, FPS avg/1%low phone or UNVERIFIED, APK MB, draw calls/tris.
 No perfect/smooth claims without device proof.
+
+## Status 2027-01-01
+- Backup branch backup-before-rebuild-2027-01-01 at aa0786a created.
+- Rebuild branch rebuild-from-twin-worlds: M1 data 94d168b; deleted frost-wyvern-apose, lava-golem-apose, swamp-brute-apose, wade-hero-apose, old boss.glb (HEAD badca93).
+- Binary GLB/texture copy cannot go through Muse GitHub push_files (UTF-8 only): Antigravity/local git copies rigged GLBs + maps + PBR 1K from Twin-Worlds read-only, verifies SHA256, then Rust translation milestones M2-M5.
