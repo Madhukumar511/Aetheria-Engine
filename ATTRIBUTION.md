@@ -3,6 +3,13 @@
 ## Engine & Code
 - `Aetheria-Engine` source code: **MIT License** (see `Cargo.toml`).
 
+## Physics Middleware
+- **`rapier3d` `0.36.1`** (wrapped strictly inside `crates/aetheria-physics`; zero Rapier types exposed to game code)
+  - License: **Apache-2.0**
+  - Author: Dimforge (`https://rapier.rs`, `https://github.com/dimforge/rapier`)
+  - Used in P1 for terrain `HeightField`, building box colliders, tree/boulder cylinder colliders, character capsule colliders, `KinematicCharacterController`, and wireframe collider debug export.
+  - APK size delta: recorded after CI build in `docs/performance.md`.
+
 ## Terrain PBR Textures (Poly Haven — CC0 1.0)
 Source: [Poly Haven](https://polyhaven.com/textures) — **CC0 1.0 Universal (Public Domain Dedication)**. Re-encoded as 2048×2048 JPEGs with runtime mipmap generation enabled:
 - `game_assets/textures/grass_albedo.jpg`

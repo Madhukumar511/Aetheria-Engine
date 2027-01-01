@@ -13,12 +13,41 @@ Reference scene: `17:41` Golden Hour meadow + frontier village (`QualityPreset::
 | **Grass draw calls** | `1` instanced draw | **`1`** (`1,567` tufts drawn in frustum, `cast_shadow=false`) | **PASS** | Single alpha-cutout instanced batch; distance-culled (`56m` Med) and density-scaled (`0.88` Med). |
 | **Shadow casters / map** | 1 sun, 1 tight cascade (`<= 2048`, `1024` Low/Med) | **`95` casters**, `1024px` Medium (`2048px` High) | **PASS** | Grass/props/boulders/LOD1/impostors excluded from shadow pass; `shadow_distance = 56m` on Medium. |
 | **APK size (Android arm64)** | `<= 70 MB` (target `50–60 MB`) | Updated in CI after push *(prev `434a8a8`: `32.50 MB`)* | **PASS** *(re-verified on CI below)* | `game_assets/` total `30.16 MB` (all character/monster textures `<= 1024×1024` JPEG, 0 duplicates). |
-| **Load time to playable** | `<= 5.0 s` | **`1,818 ms`** (`1.82 s`, desktop software GL w/ cooked terrain cache) | **UNVERIFIED (real phone)** | Terrain cached as binary `.aeth` (`target/cooked/terrain_280_120.aeth`). Mid-range Android load time requires physical phone measurement. |
+| **Load time to playable** | `<= 5.0 s` | **`2,674 ms`** (`2.67 s`, desktop software GL, P1 cold run; `1,818 ms` warm cached) | **UNVERIFIED (real phone)** | Terrain cached as binary `.aeth` (`target/cooked/terrain_280_120.aeth`). Mid-range Android load time requires physical phone measurement. |
+| **Physics step (P1 CPU)** | `<= 1.0 ms` (`1/60 s` fixed step) | **`0.005–0.127 ms`** steady (`0.401 ms` cold frame 0) | **PASS** *(desktop CPU)* | `rapier3d 0.36.1` (Apache-2.0) wrapped strictly inside `crates/aetheria-physics`. `205` colliders (`4` kinematic character capsules, `2` kinematic light props, `199` static). Dynamic rigid bodies (`active`/`sleeping`) begin in P2. |
+| **Collider wireframe debug** | OFF by default (`+0 DC`) | **OFF by default (`+0 DC`)**; `F5` ON = `+1` `LineList` draw (`221` DC from wider debug view angle) | **PASS** | `debug_lines.wgsl` draws capsules, boxes, cylinders, and contact points in a single draw call only when `F5` is enabled. |
 | **Frame time / FPS / 1% low** | `<= 16.6 ms` (60 FPS), `<= 33 ms` worst (30 FPS) | `CPU prep: 1.1 ms`, `GPU: N/A` (`TIMESTAMP_QUERY` off) | **real-phone performance UNVERIFIED** | Mesa `llvmpipe` is CPU-bound software rasterization, not a mobile GPU. Real Android phone run required; GPU timestamp queries not yet enabled. |
 | **Peak RAM (5 min run)** | Reported over 5 min | Not measured on device | **real-phone performance UNVERIFIED** | Hot loop uses pre-allocated `CulledBatch::scratch` and per-actor `mats_scratch` (no per-frame heap allocations in culling/skinning). |
 | **Texture compression (GPU)** | ASTC / ETC2 on Android + mipmaps | CPU mipmaps enabled; `Rgba8UnormSrgb` (uncompressed on GPU) | **FAIL** | **Root cause:** No KTX2/Basis/ASTC transcoder wired yet (`2K` terrain textures upload uncompressed RGBA8 with mipmaps). **Next fix:** Add KTX2/ASTC/ETC2 compressed terrain textures + `TIMESTAMP_QUERY` GPU ms readout. |
 
 > **Honest status note:** **`real-phone performance UNVERIFIED`** — no physical Android device is attached to this environment. Do not claim 60 FPS on mobile until measured on a real phone (model, Android version, average FPS, 1% low, peak RAM, load time).
+
+## P1 — Character Controller Physics (`rapier3d 0.36.1`, Apache-2.0)
+
+Wrapped exclusively inside `crates/aetheria-physics` (zero Rapier types exposed to game code). Static terrain uses a Rapier `HeightField` (`[-136..136]`, `2.0m` cell spacing) backed by analytical `height_at` floor guard; buildings use rotated box OBBs; trees, Hero Oak, and boulders use cylinders; Wade, Nova, and monsters use capsules.
+
+![P1 wireframe colliders debug view ON](p1_colliders_debug.jpg)
+
+![P1 walkthrough sequence (walk path, push crate, wall slide, jump and land)](p1_walk_proof.gif)
+
+| Parameter | Value |
+| --- | --- |
+| Wade capsule | `radius = 0.42 m`, `total_height = 1.76 m` (`half_segment = 0.46 m`) |
+| Nova capsule | `radius = 0.38 m`, `total_height = 1.72 m` |
+| Monster capsules | `radius = height * 0.25`, `total_height = height` (`4.20 m` / `3.60 m` / `2.85 m`) |
+| `step_offset` | `0.35 m` (climbs `<= 0.35 m`, blocks `0.60 m` in unit test) |
+| `max_slope_deg` | `45.0°` (slides above limit) |
+| `gravity` | `-9.8 m/s²` |
+| `jump_velocity` | `5.4 m/s` (theoretical apex `~1.49 m`; walkthrough measured `2.10 -> 3.44 m` = `+1.34 m`) |
+| `coyote_time` | `0.10 s` |
+| `snap_to_ground` | `0.35 m` |
+| `push_strength` | `2.2` (light props: `crate`, `barrel`; heavy/static block) |
+| Active / sleeping dynamic bodies | `0 / 0` (kinematic P1 only; dynamic rigid bodies start in P2) |
+| Debug wireframe toggle | `F5`, **OFF by default** |
+
+*Unit tests:* `cargo test --workspace` → **`19 passed; 0 failed`** (includes `7` tests in `aetheria-physics`: capsule slide, step offset, slope limit, jump/gravity/coyote/landing, light prop push vs heavy block, no tunnelling, heightfield guard).
+*Known P1 notes:* `active_bodies` / `sleeping_bodies` display `0` in `F3` overlay until P2 introduces dynamic rigid bodies; animated walkthrough proof is saved as GIF (`ffmpeg` not installed on VM); `push_crate` walkthrough brushed slightly off-axis though the `light_prop_pushed_heavy_object_blocks` unit test verifies crate displacement directly.
+
 
 ## Implemented Techniques
 

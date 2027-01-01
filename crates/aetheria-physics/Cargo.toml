@@ -1,0 +1,12 @@
+[package]
+name = "aetheria-physics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aetheria-core.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+log.workspace = true
+rapier3d.workspace = true

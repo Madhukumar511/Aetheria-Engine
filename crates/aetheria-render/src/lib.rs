@@ -27,6 +27,7 @@ mod tests {
             ("water.wgsl", include_str!("shaders/water.wgsl")),
             ("shaft.wgsl", include_str!("shaders/shaft.wgsl")),
             ("lens_flare.wgsl", include_str!("shaders/lens_flare.wgsl")),
+            ("debug_lines.wgsl", include_str!("shaders/debug_lines.wgsl")),
             ("hud.wgsl", include_str!("shaders/hud.wgsl")),
         ];
         let mut validator = Validator::new(ValidationFlags::all(), Capabilities::empty());

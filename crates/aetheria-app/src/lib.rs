@@ -10,6 +10,9 @@ use aetheria_core::{
     FixedTimestep, GrassCrushZone, InputState, LightingState, NodeId, NodeKind, QualityPreset,
     SceneTree, Transform3D, ARENA_CENTER, ARENA_RADIUS, LAKE_CENTER, SPAWN_POS, WATER_Y,
 };
+use aetheria_physics::{
+    CharacterConfig, CharacterId, ColliderTag, PhysicsWorld, PropId, PropWeight,
+};
 use aetheria_render::{
     wgpu, DebugOverlay, DrawBatch, HudBuilder, HudSnapshot, InstanceRaw, Renderer, SkinUniforms,
     SkinnedBatch,
@@ -247,7 +250,11 @@ struct WorldGpu {
     boss_batch_range: std::ops::Range<usize>,
     shafts: DrawBatch,
     shaft_anchors: Vec<(Vec3, f32, f32)>,
-    colliders: CollisionWorld,
+    colliders: CollisionWorld, // Grass exclusion zones only
+    physics: PhysicsWorld,     // P1 Rapier3D character controller & world colliders
+    hero_phys: CharacterId,
+    actor_phys: Vec<CharacterId>,
+    light_props: Vec<(PropId, usize, f32)>,
     tree_lod_report: Vec<TreeLodReport>,
 }
 
@@ -264,6 +271,8 @@ pub struct AetheriaEngineApp {
     dyn_res: DynamicResolution,
     fixed_step: FixedTimestep,
     show_debug: bool,
+    show_colliders: bool,
+    land_timer: f32,
 
     camera: Camera3D,
     input: InputState,
@@ -343,7 +352,9 @@ impl Default for AetheriaEngineApp {
             quality: QualityPreset::Medium,
             dyn_res: DynamicResolution::new(QualityPreset::Medium.base_render_scale()),
             fixed_step: FixedTimestep::default(),
-            show_debug: false, // OFF by default in release builds!
+            show_debug: false,
+            show_colliders: false,
+            land_timer: 0.0, // OFF by default in release builds!
             camera: Camera3D::default(),
             input: InputState::default(),
             player_pos: hero_pos,
@@ -433,6 +444,9 @@ impl AetheriaEngineApp {
 
         let mut culled: Vec<CulledBatch> = Vec::new();
         let mut colliders = CollisionWorld::new();
+        let mut physics = PhysicsWorld::new_aetheria_terrain(136.0, 2.0);
+        let mut light_props: Vec<(PropId, usize, f32)> = Vec::new();
+        let mut actor_phys: Vec<CharacterId> = Vec::new();
         let mut shaft_anchors = Vec::with_capacity(18);
         let mut tree_lod_report = Vec::new();
         let mut seed: u32 = 0xAE7E_11A1;
@@ -494,6 +508,7 @@ impl AetheriaEngineApp {
                 let v = 0.88 + next_f() * 0.24;
                 insts.push(InstanceRaw::from_mat(m, [v, v * 0.99, v * 0.95, 1.0], 0.78, 0.0, 0.42, sway));
                 colliders.add_circle(Vec2::new(x, z), 0.72 * s, false);
+                physics.add_cylinder_collider(Vec3::new(x, y - 0.2, z), 0.72 * s, h * s * 0.72, ColliderTag::Tree);
                 if shaft_anchors.len() < 18 && (Vec2::new(x, z) - SPAWN_POS).length() < 62.0 {
                     shaft_anchors.push((Vec3::new(x, y + h * s * 0.78, z), 21.0, 2.8 + next_f() * 1.4));
                 }
@@ -560,6 +575,7 @@ impl AetheriaEngineApp {
                 true,
             );
             colliders.add_circle(Vec2::new(hx, hz), 1.15, true);
+            physics.add_cylinder_collider(Vec3::new(hx, height_at(hx, hz) - 0.2, hz), 1.15, 9.0, ColliderTag::Tree);
             shaft_anchors.push((Vec3::new(hx, height_at(hx, hz) + 10.0, hz), 22.0, 3.6));
         }
 
@@ -583,10 +599,11 @@ impl AetheriaEngineApp {
         for (lbl, path, h, bx, bz, yaw) in buildings {
             if let Some(model) = load_static_glb(path, Some(h)) {
                 let (hx, hz) = model_xz_half_extents(&model);
+                let by = height_at(bx, bz) - 0.15;
                 let m = Mat4::from_scale_rotation_translation(
                     Vec3::ONE,
                     Quat::from_rotation_y(yaw),
-                    Vec3::new(bx, height_at(bx, bz) - 0.15, bz),
+                    Vec3::new(bx, by, bz),
                 );
                 push_model_culled(
                     &mut culled,
@@ -601,6 +618,12 @@ impl AetheriaEngineApp {
                     true,
                 );
                 colliders.add_obb(Vec2::new(bx, bz), Vec2::new(hx * 0.92, hz * 0.92), yaw, true);
+                physics.add_box_collider(
+                    Vec3::new(bx, by + h * 0.45, bz),
+                    Vec3::new(hx * 0.92, h * 0.45, hz * 0.92),
+                    yaw,
+                    ColliderTag::Building,
+                );
             }
         }
 
@@ -628,25 +651,28 @@ impl AetheriaEngineApp {
                 let v = 0.36 + next_f() * 0.18;
                 rocks.push(InstanceRaw::from_mat(m, [v, v * 0.95, v * 0.88, 1.0], 0.90, 0.02, 0.12, 0.0));
                 colliders.add_circle(Vec2::new(x, z), base_r * s * 0.90, true);
+                physics.add_cylinder_collider(Vec3::new(x, y - 0.25, z), base_r * s * 0.85, 2.0 * s, ColliderTag::Boulder);
             }
             push_model_culled(&mut culled, renderer, "boulder", &boulder, rocks, 3.0, false, 0.0, None, false);
         }
 
         let prop_placements = [
-            ("sign", "models/prop-signpost.glb", 2.2, path_x(44.0) + 2.4, 44.0, -0.4),
-            ("lantern", "models/prop-lantern.glb", 2.1, -11.5, 43.0, 0.0),
-            ("barrel", "models/prop-barrel.glb", 1.1, -11.0, 45.2, 0.5),
-            ("crate", "models/prop-crate.glb", 1.0, -12.6, 46.5, 0.2),
-            ("fence", "models/prop-fence.glb", 1.4, -7.2, 46.0, 0.3),
+            ("sign", "models/prop-signpost.glb", 2.2, path_x(44.0) + 2.4, 44.0, -0.4, PropWeight::Heavy),
+            ("lantern", "models/prop-lantern.glb", 2.1, -11.5, 43.0, 0.0, PropWeight::Heavy),
+            ("barrel", "models/prop-barrel.glb", 1.1, -11.0, 45.2, 0.5, PropWeight::Light),
+            ("crate", "models/prop-crate.glb", 1.0, -3.2, 48.8, 0.2, PropWeight::Light),
+            ("fence", "models/prop-fence.glb", 1.4, -7.2, 46.0, 0.3, PropWeight::Heavy),
         ];
-        for (lbl, path, h, px, pz, yaw) in prop_placements {
+        for (lbl, path, h, px, pz, yaw, weight) in prop_placements {
             if let Some(m_glb) = load_static_glb(path, Some(h)) {
                 let (hx, hz) = model_xz_half_extents(&m_glb);
+                let py = height_at(px, pz) - 0.05;
                 let m = Mat4::from_scale_rotation_translation(
                     Vec3::ONE,
                     Quat::from_rotation_y(yaw),
-                    Vec3::new(px, height_at(px, pz) - 0.05, pz),
+                    Vec3::new(px, py, pz),
                 );
+                let idx = culled.len();
                 push_model_culled(
                     &mut culled,
                     renderer,
@@ -659,7 +685,16 @@ impl AetheriaEngineApp {
                     Some(85.0),
                     false,
                 );
-                colliders.add_obb(Vec2::new(px, pz), Vec2::new(hx * 0.95, hz * 0.95), yaw, true);
+                colliders.add_obb(Vec2::new(px, pz), Vec2::new(hx * 0.95, hz * 0.95), yaw, weight != PropWeight::Light);
+                let pid = physics.add_prop_box(
+                    Vec3::new(px, py, pz),
+                    Vec3::new((hx * 0.95).max(0.25), h * 0.5, (hz * 0.95).max(0.25)),
+                    yaw,
+                    weight,
+                );
+                if weight == PropWeight::Light {
+                    light_props.push((pid, idx, yaw));
+                }
             }
         }
 
@@ -669,10 +704,11 @@ impl AetheriaEngineApp {
             let hx = 4.6;
             let hz = 47.0;
             let hyaw = -2.1;
+            let hy = height_at(hx, hz) - 0.02;
             let m = Mat4::from_scale_rotation_translation(
                 Vec3::ONE,
                 Quat::from_rotation_y(hyaw),
-                Vec3::new(hx, height_at(hx, hz) - 0.02, hz),
+                Vec3::new(hx, hy, hz),
             );
             push_model_culled(
                 &mut culled,
@@ -687,14 +723,21 @@ impl AetheriaEngineApp {
                 true,
             );
             colliders.add_obb(Vec2::new(hx, hz), Vec2::new(hx_e * 0.85, hz_e * 0.85), hyaw, true);
+            physics.add_box_collider(
+                Vec3::new(hx, hy + 0.95, hz),
+                Vec3::new(hx_e * 0.82, 0.95, hz_e * 0.82),
+                hyaw,
+                ColliderTag::HeavyProp,
+            );
         }
         if let Some(nova) = load_static_glb("models/nova.glb", Some(1.72)) {
             let nx = -5.4;
             let nz = 48.2;
+            let ny = height_at(nx, nz);
             let m = Mat4::from_scale_rotation_translation(
                 Vec3::ONE,
                 Quat::from_rotation_y(1.1),
-                Vec3::new(nx, height_at(nx, nz), nz),
+                Vec3::new(nx, ny, nz),
             );
             push_model_culled(
                 &mut culled,
@@ -709,6 +752,7 @@ impl AetheriaEngineApp {
                 false,
             );
             colliders.add_circle(Vec2::new(nx, nz), 0.55, false);
+            let _nova_phys = physics.add_character(Vec3::new(nx, ny, nz), CharacterConfig::nova());
         }
 
         // 6. Boss Golem in the Boss Arena
@@ -730,6 +774,7 @@ impl AetheriaEngineApp {
         }
         let boss_end = culled.len();
         colliders.add_circle(Vec2::new(self.boss_pos.x, self.boss_pos.z), 2.4, true);
+        physics.add_cylinder_collider(self.boss_pos, 2.4, 10.5, ColliderTag::Character);
 
         // 7. 8 Glowing Gold Nuggets (opaque emissive — zero full-screen transparent overdraw!)
         let gold_culled_idx = culled.len();
@@ -799,6 +844,7 @@ impl AetheriaEngineApp {
         // 9. NEW 49-bone Rigged Wade (`wade-hero-apose.glb`) + 3 NEW 49-bone Monsters!
         let mut skinned_batches = Vec::new();
         let mut actors = Vec::new();
+        let mut hero_phys = None;
         let actor_specs = [
             ("Wade", "models/wade-hero-apose.glb", 1.76, RigArchetype::HeroHumanoid, SPAWN_POS.x, SPAWN_POS.y, 0.0, 0.0),
             ("LavaGolem", "models/lava-golem-apose.glb", 4.20, RigArchetype::HeavyBrute, -28.0, 22.0, 4.5, 0.45),
@@ -818,9 +864,15 @@ impl AetheriaEngineApp {
                         height_at(ax, az)
                     };
                     let home = Vec3::new(ax, ay, az);
-                    if name != "Wade" {
+                    let cid = if name == "Wade" {
+                        let id = physics.add_character(home, CharacterConfig::wade());
+                        hero_phys = Some(id);
+                        id
+                    } else {
                         colliders.add_circle(Vec2::new(ax, az), h * 0.28, false);
-                    }
+                        physics.add_character(home, CharacterConfig::monster(h, h * 0.25))
+                    };
+                    actor_phys.push(cid);
                     actors.push(SkinnedActor {
                         name,
                         batch_idx,
@@ -844,6 +896,10 @@ impl AetheriaEngineApp {
                 }
             }
         }
+        let hero_phys = hero_phys.unwrap_or_else(|| {
+            physics.add_character(self.player_pos, CharacterConfig::wade())
+        });
+        physics.refresh_query_pipeline();
 
         let shaft_init: Vec<InstanceRaw> = shaft_anchors.iter().map(|_| InstanceRaw::identity(1.0, 0.0, 0.0)).collect();
         let shafts = renderer.create_batch("shafts", &build_cone_shaft(10), &shaft_init, None, 0.0, [0.0; 3], false, true);
@@ -851,6 +907,13 @@ impl AetheriaEngineApp {
         for r in &tree_lod_report {
             log::info!("LOD {} => LOD0={} tris, LOD1={} tris, Impostor={} tris", r.species, r.lod0_tris, r.lod1_tris, r.impostor_tris);
         }
+        log::info!(
+            "P1 PhysicsWorld ready: rapier3d={}, colliders={}, characters={}, light_props={}",
+            PhysicsWorld::rapier_version(),
+            physics.stats.static_colliders,
+            actor_phys.len(),
+            light_props.len(),
+        );
 
         WorldGpu {
             terrain,
@@ -865,6 +928,10 @@ impl AetheriaEngineApp {
             shafts,
             shaft_anchors,
             colliders,
+            physics,
+            hero_phys,
+            actor_phys,
+            light_props,
             tree_lod_report,
         }
     }
@@ -907,7 +974,12 @@ impl AetheriaEngineApp {
     fn reset_hero(&mut self) {
         let y = height_at(SPAWN_POS.x, SPAWN_POS.y);
         self.player_pos = Vec3::new(SPAWN_POS.x, y, SPAWN_POS.y);
+        self.player_vel = Vec3::ZERO;
         self.player_vel_y = 0.0;
+        self.land_timer = 0.0;
+        if let Some(w) = self.world.as_mut() {
+            w.physics.teleport_character(w.hero_phys, self.player_pos);
+        }
         self.hero_hp = 1.0;
         self.stamina = 1.0;
         self.boss_hp = 1.0;
@@ -1096,6 +1168,9 @@ impl AetheriaEngineApp {
                     };
                     let move_dir = Vec3::new(nx - actor.pos.x, 0.0, nz - actor.pos.z).normalize_or(Vec3::NEG_Z);
                     actor.pos = Vec3::new(nx, ny, nz);
+                    if let Some(&cid) = world.actor_phys.get(ai) {
+                        world.physics.set_character_feet_pos(cid, actor.pos);
+                    }
                     actor.yaw = yaw_for_neg_z_forward(move_dir);
                     let desired = if dist < 6.0 { "attack" } else { "walk" };
                     if desired != actor.clip {
@@ -1222,11 +1297,35 @@ impl AetheriaEngineApp {
             } else {
                 3.2
             };
-            self.player_vel = self.player_vel.lerp(target_vel, (accel * fdt).clamp(0.0, 1.0));
-            if self.player_vel.length_squared() < 0.0004 && stick_mag <= 0.04 {
-                self.player_vel = Vec3::ZERO;
+            let smoothed_vel = self.player_vel.lerp(target_vel, (accel * fdt).clamp(0.0, 1.0));
+            let jump_now = self.input.consume_jump();
+            if let Some(world) = self.world.as_mut() {
+                let out = world.physics.move_character(world.hero_phys, smoothed_vel, jump_now, fdt);
+                self.player_pos = out.pos;
+                self.player_vel = Vec3::new(out.vel.x, 0.0, out.vel.z);
+                self.player_vel_y = out.vel.y;
+                if out.just_landed && out.impact_speed > 2.2 {
+                    self.land_timer = 0.18;
+                }
+                if let Some((pid, _)) = out.pushed_prop {
+                    if let Some(pp) = world.physics.prop_position(pid) {
+                        for &(lpid, cidx, yaw) in &world.light_props {
+                            if lpid == pid {
+                                let m = Mat4::from_scale_rotation_translation(
+                                    Vec3::ONE,
+                                    Quat::from_rotation_y(yaw),
+                                    Vec3::new(pp.x, pp.y - 0.05, pp.z),
+                                );
+                                if let Some(inst) = world.culled.get_mut(cidx).and_then(|cb| cb.all_instances.first_mut()) {
+                                    *inst = InstanceRaw::from_mat(m, [1.0; 4], 0.78, 0.08, 0.30, 0.0);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.player_pos += target_vel * fdt;
             }
-            self.player_pos += self.player_vel * fdt;
 
             if stick_mag > 0.06 {
                 let target_yaw = yaw_for_neg_z_forward(wish_dir);
@@ -1237,16 +1336,6 @@ impl AetheriaEngineApp {
                 self.player_yaw += diff * (8.5 * fdt).min(1.0);
             }
 
-            if let Some(world) = &self.world {
-                let pxz = world.colliders.resolve_circle(Vec2::new(self.player_pos.x, self.player_pos.z), 0.45);
-                self.player_pos.x = pxz.x.clamp(-126.0, 126.0);
-                self.player_pos.z = pxz.y.clamp(-126.0, 126.0);
-            }
-
-            let ground_y = height_at(self.player_pos.x, self.player_pos.z).max(WATER_Y + 0.02);
-            if self.input.consume_jump() && grounded {
-                self.player_vel_y = 7.4;
-            }
             if self.input.consume_attack() {
                 self.trigger_attack(false);
             }
@@ -1256,11 +1345,8 @@ impl AetheriaEngineApp {
             if self.emote_timer > 0.0 {
                 self.emote_timer = (self.emote_timer - fdt).max(0.0);
             }
-            self.player_vel_y -= 19.6 * fdt;
-            self.player_pos.y += self.player_vel_y * fdt;
-            if self.player_pos.y < ground_y {
-                self.player_pos.y = ground_y;
-                self.player_vel_y = 0.0;
+            if self.land_timer > 0.0 {
+                self.land_timer = (self.land_timer - fdt).max(0.0);
             }
 
             for (gp, collected) in &mut self.gold_positions {
@@ -1363,6 +1449,7 @@ impl AetheriaEngineApp {
         );
         if self.show_debug {
             let st = renderer.last_stats;
+            let ps = world.physics.stats;
             hud.build_debug_overlay(&DebugOverlay {
                 preset_label: self.quality.label(),
                 fps: self.fps_display,
@@ -1375,9 +1462,19 @@ impl AetheriaEngineApp {
                 visible_triangles: st.visible_triangles,
                 grass_instances: self.grass_drawn,
                 render_scale: self.dyn_res.scale,
+                physics_ms: ps.step_ms,
+                active_bodies: ps.active_bodies,
+                sleeping_bodies: ps.sleeping_bodies,
+                colliders_on: self.show_colliders,
             });
         }
         renderer.upload_hud(&hud.vertices);
+        if self.show_colliders {
+            let lines = world.physics.build_debug_lines(self.player_pos, 58.0);
+            renderer.upload_debug_lines(&lines);
+        } else {
+            renderer.upload_debug_lines(&[]);
+        }
 
         let refs: Vec<&DrawBatch> = world.culled.iter().map(|c| &c.batch).collect();
         if let Err(err) = renderer.render_frame(
@@ -1460,6 +1557,7 @@ impl ApplicationHandler for AetheriaEngineApp {
                         KeyCode::KeyT if pressed => self.cycle_time_preset(),
                         KeyCode::F3 if pressed => self.show_debug = !self.show_debug,
                         KeyCode::F4 if pressed => self.cycle_quality(),
+                        KeyCode::F5 if pressed => self.show_colliders = !self.show_colliders,
                         _ => {}
                     }
                 }
@@ -1607,6 +1705,7 @@ pub fn capture_proof_pack(out_dir: &str) -> Result<(), String> {
             );
             if with_overlay {
                 let st = renderer.last_stats;
+                let ps = world.physics.stats;
                 hud.build_debug_overlay(&DebugOverlay {
                     preset_label: app.quality.label(),
                     fps: 0.0,
@@ -1619,11 +1718,21 @@ pub fn capture_proof_pack(out_dir: &str) -> Result<(), String> {
                     visible_triangles: st.visible_triangles,
                     grass_instances: grass_drawn,
                     render_scale: app.dyn_res.scale,
+                    physics_ms: ps.step_ms,
+                    active_bodies: ps.active_bodies,
+                    sleeping_bodies: ps.sleeping_bodies,
+                    colliders_on: app.show_colliders,
                 });
             }
             renderer.upload_hud(&hud.vertices);
         } else {
             renderer.upload_hud(&[]);
+        }
+        if app.show_colliders {
+            let lines = world.physics.build_debug_lines(app.player_pos, 58.0);
+            renderer.upload_debug_lines(&lines);
+        } else {
+            renderer.upload_debug_lines(&[]);
         }
 
         let refs: Vec<&DrawBatch> = world.culled.iter().map(|c| &c.batch).collect();
@@ -1657,11 +1766,94 @@ pub fn capture_proof_pack(out_dir: &str) -> Result<(), String> {
     let cam_ref = focus + Vec3::new(1.57_f32.sin() * cp * 5.4, 0.16_f32.sin() * 5.4 + 0.65, 1.57_f32.cos() * cp * 5.4);
     let stats = capture_one(&mut app, &mut renderer, cam_ref, focus, 2.0, "idle", "01_reference_1741.png", true, false)?;
     let _ = capture_one(&mut app, &mut renderer, cam_ref, focus, 2.1, "idle", "01_reference_overlay.png", true, true)?;
+    let ps_snap = app.world.as_ref().unwrap().physics.stats;
     println!(
-        "STATS load_ms={load_ms} main_dc={} shadow_dc={} hud_dc={} total_dc={} visible_tris={} shadow_casters={} grass_drawn={} render_scale={:.2}",
+        "STATS load_ms={load_ms} main_dc={} shadow_dc={} hud_dc={} total_dc={} visible_tris={} shadow_casters={} grass_drawn={} render_scale={:.2} phys_ms={:.3} active_bodies={} sleeping_bodies={} static_colliders={}",
         stats.main_draw_calls, stats.shadow_draw_calls, stats.hud_draw_calls, stats.total_draw_calls,
-        stats.visible_triangles, stats.shadow_casters, app.grass_drawn, app.dyn_res.scale
+        stats.visible_triangles, stats.shadow_casters, app.grass_drawn, app.dyn_res.scale,
+        ps_snap.step_ms, ps_snap.active_bodies, ps_snap.sleeping_bodies, ps_snap.static_colliders
     );
+
+    // P1 proof shot: Debug collider wireframe ON (capsules, boxes, cylinders, contacts) + F3 overlay!
+    app.show_colliders = true;
+    let _ = capture_one(&mut app, &mut renderer, cam_ref + Vec3::new(2.0, 1.2, 2.5), focus, 2.2, "idle", "01_p1_colliders_debug.png", true, true)?;
+    let dbg_dc = renderer.last_stats.total_draw_calls;
+    println!("DEBUG_COLLIDERS_ON total_dc={dbg_dc} main_dc={}", renderer.last_stats.main_draw_calls);
+
+    // P1 proof sequence: real fixed-timestep move_character walkthrough (meadow -> path -> crate push -> cabin wall slide -> jump + land!)
+    let seq_dir = format!("{out_dir}/p1_seq");
+    std::fs::create_dir_all(&seq_dir).map_err(|e| format!("mkdir p1_seq: {e}"))?;
+    let mut seq_idx = 0usize;
+    let mut step_and_save = |app: &mut AetheriaEngineApp,
+                             renderer: &mut Renderer,
+                             vel: Vec3,
+                             jump: bool,
+                             ticks: usize,
+                             label: &str|
+     -> Result<(), String> {
+        for ti in 0..ticks {
+            let out = {
+                let w = app.world.as_mut().unwrap();
+                let o = w.physics.move_character(w.hero_phys, vel, jump && ti == 0, 1.0 / 60.0);
+                if let Some((pid, _)) = o.pushed_prop {
+                    if let Some(pp) = w.physics.prop_position(pid) {
+                        for &(lpid, cidx, yaw) in &w.light_props {
+                            if lpid == pid {
+                                let m = Mat4::from_scale_rotation_translation(
+                                    Vec3::ONE,
+                                    Quat::from_rotation_y(yaw),
+                                    Vec3::new(pp.x, pp.y - 0.05, pp.z),
+                                );
+                                if let Some(inst) = w.culled.get_mut(cidx).and_then(|cb| cb.all_instances.first_mut()) {
+                                    *inst = InstanceRaw::from_mat(m, [1.0; 4], 0.78, 0.08, 0.30, 0.0);
+                                }
+                            }
+                        }
+                    }
+                }
+                o
+            };
+            app.player_pos = out.pos;
+            if vel.length_squared() > 0.04 {
+                app.player_yaw = yaw_for_neg_z_forward(vel.normalize());
+            }
+            if ti % 10 == 0 || o_landed(out) {
+                let clip = if !out.grounded {
+                    "run"
+                } else if vel.length() > 4.2 {
+                    "run"
+                } else if vel.length() > 0.25 {
+                    "walk"
+                } else {
+                    "idle"
+                };
+                let f = app.player_pos + Vec3::new(0.0, 1.35, 0.0);
+                let c = f + Vec3::new(4.2, 2.2, 5.4);
+                let fname = format!("p1_seq/frame_{seq_idx:03}.png");
+                let _ = capture_one(app, renderer, c, f, 2.5 + seq_idx as f32 * 0.14, clip, &fname, true, true)?;
+                if ti % 20 == 0 || o_landed(out) {
+                    println!("P1 [{label}] frame={seq_idx} pos=({:.2},{:.2},{:.2}) grounded={} wall={} landed={} phys_ms={:.3}",
+                        out.pos.x, out.pos.y, out.pos.z, out.grounded, out.wall_hit, out.just_landed,
+                        app.world.as_ref().unwrap().physics.stats.step_ms);
+                }
+                seq_idx += 1;
+            }
+        }
+        Ok(())
+    };
+    fn o_landed(o: aetheria_physics::CharacterMoveOutput) -> bool {
+        o.just_landed
+    }
+    // 1. Walk meadow -> path toward light crate (-3.2, 48.8)
+    step_and_save(&mut app, &mut renderer, Vec3::new(-3.1, 0.0, 0.0), false, 45, "walk_path")?;
+    // 2. Walk into crate & push it forward
+    step_and_save(&mut app, &mut renderer, Vec3::new(-2.8, 0.0, -2.0), false, 50, "push_crate")?;
+    // 3. Walk diagonally into cabin wall (wall slide!)
+    step_and_save(&mut app, &mut renderer, Vec3::new(-4.8, 0.0, -2.4), false, 60, "wall_slide")?;
+    // 4. Jump with gravity -9.8 & detect landing
+    step_and_save(&mut app, &mut renderer, Vec3::new(2.0, 0.0, 1.5), true, 75, "jump_land")?;
+    println!("P1_SEQ_DONE frames={seq_idx}");
+    app.show_colliders = false;
 
     // 2. New 49-bone Wade close-up in walk pose
     let wade_p = app.player_pos;

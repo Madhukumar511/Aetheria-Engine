@@ -4,7 +4,7 @@ use crate::mesh::{
     GpuMesh, InstanceBuffer, InstanceRaw, MaterialParams, SkinUniforms, SkinnedBatch,
 };
 use aetheria_assets::{LoadedTexture, RawMesh, SkinnedPrimitive};
-use aetheria_core::{Camera3D, GrassCrushZone, LightingState, WATER_Y};
+use aetheria_core::{Camera3D, DebugLineVertex, GrassCrushZone, LightingState, WATER_Y};
 use glam::{Mat4, Vec3};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
@@ -13,6 +13,7 @@ use winit::window::Window;
 pub const SHADOW_MAP_SIZE: u32 = 2048;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const MAX_HUD_VERTS: usize = 16384;
+const MAX_DEBUG_LINE_VERTS: usize = 16384;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RenderStats {
@@ -83,9 +84,11 @@ pub struct Renderer {
     shaft_pipe: wgpu::RenderPipeline,
     lens_flare_pipe: wgpu::RenderPipeline,
     hud_pipe: wgpu::RenderPipeline,
-
     hud_vb: wgpu::Buffer,
     hud_vert_count: u32,
+    debug_line_pipe: wgpu::RenderPipeline,
+    debug_line_vb: wgpu::Buffer,
+    debug_line_count: u32,
 }
 
 impl Renderer {
@@ -866,6 +869,61 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
+        let debug_line_mod = Self::load_shader(&device, "debug_lines", include_str!("shaders/debug_lines.wgsl"));
+        let debug_line_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("debug_line_layout"),
+            bind_group_layouts: &[&global_bgl],
+            push_constant_ranges: &[],
+        });
+        const DEBUG_LINE_ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![
+            0 => Float32x3,
+            1 => Float32x4,
+        ];
+        let debug_line_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("debug_line_pipe"),
+            layout: Some(&debug_line_layout),
+            vertex: wgpu::VertexState {
+                module: &debug_line_mod,
+                entry_point: Some("vs_main"),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<DebugLineVertex>() as wgpu::BufferAddress,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &DEBUG_LINE_ATTRS,
+                }],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &debug_line_mod,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let debug_line_vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("debug_line_vb"),
+            size: (MAX_DEBUG_LINE_VERTS * std::mem::size_of::<DebugLineVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         Ok(Self {
             instance,
             surface,
@@ -904,6 +962,9 @@ impl Renderer {
             hud_pipe,
             hud_vb,
             hud_vert_count: 0,
+            debug_line_pipe,
+            debug_line_vb,
+            debug_line_count: 0,
         })
     }
 
@@ -1082,6 +1143,15 @@ impl Renderer {
             self.queue.write_buffer(&self.hud_vb, 0, bytemuck::cast_slice(&verts[..n]));
         }
         self.hud_vert_count = n as u32;
+    }
+
+    /// Uploads collider wireframe line vertices (pass empty slice when debug view is OFF).
+    pub fn upload_debug_lines(&mut self, verts: &[DebugLineVertex]) {
+        let n = verts.len().min(MAX_DEBUG_LINE_VERTS);
+        if n > 0 {
+            self.queue.write_buffer(&self.debug_line_vb, 0, bytemuck::cast_slice(&verts[..n]));
+        }
+        self.debug_line_count = n as u32;
     }
 
     fn compute_light_vp(focus: Vec3, light_dir: Vec3, extent: f32) -> Mat4 {
@@ -1328,6 +1398,15 @@ impl Renderer {
             rp.draw(0..3, 0..1);
             stats.main_draw_calls += 1;
             stats.visible_triangles += 1;
+
+            // Optional P1 physics collider debug wireframe (OFF by default -> +0 DC in normal play)
+            if self.debug_line_count > 0 {
+                rp.set_pipeline(&self.debug_line_pipe);
+                rp.set_bind_group(0, &self.global_bg, &[]);
+                rp.set_vertex_buffer(0, self.debug_line_vb.slice(..));
+                rp.draw(0..self.debug_line_count, 0..1);
+                stats.main_draw_calls += 1;
+            }
 
             // Zero-WebView Native GPU HUD
             if self.hud_vert_count > 0 {

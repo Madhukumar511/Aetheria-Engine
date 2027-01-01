@@ -355,8 +355,8 @@ impl HudBuilder {
     /// Toggleable performance budget debug overlay (off by default in release builds; F3 on desktop).
     pub fn build_debug_overlay(&mut self, d: &DebugOverlay) {
         let sc = (self.height / 540.0).clamp(0.78, 1.85);
-        let panel_w = 248.0 * sc;
-        let panel_h = 122.0 * sc;
+        let panel_w = 262.0 * sc;
+        let panel_h = 140.0 * sc;
         let cx = 16.0 * sc + panel_w * 0.5;
         let cy = 114.0 * sc + panel_h * 0.5;
         self.push_shape(cx, cy, panel_w, panel_h, [0.02, 0.03, 0.05, 0.88], 0.08, 0.0);
@@ -389,6 +389,13 @@ impl HudBuilder {
         self.push_text_left(lx, 192.0 * sc, &format!("TRIS {}K", d.visible_triangles / 1000), px, tri_col);
         self.push_text_left(lx, 208.0 * sc, &format!("GRASS {}", d.grass_instances), px, ivory);
         self.push_text_left(lx, 224.0 * sc, &format!("SCALE {:.2}", d.render_scale), px, ivory);
+        self.push_text_left(
+            lx,
+            240.0 * sc,
+            &format!("PHYS {:.2}MS A:{} S:{}", d.physics_ms, d.active_bodies, d.sleeping_bodies),
+            px,
+            if d.colliders_on { [0.22, 0.96, 1.0, 0.98] } else { ivory },
+        );
     }
 }
 
@@ -405,4 +412,8 @@ pub struct DebugOverlay {
     pub visible_triangles: u64,
     pub grass_instances: u32,
     pub render_scale: f32,
+    pub physics_ms: f32,
+    pub active_bodies: usize,
+    pub sleeping_bodies: usize,
+    pub colliders_on: bool,
 }

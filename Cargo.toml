@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/aetheria-core",
     "crates/aetheria-assets",
+    "crates/aetheria-physics",
     "crates/aetheria-render",
     "crates/aetheria-app",
 ]
@@ -21,8 +22,10 @@ pollster = "0.4"
 log = "0.4"
 gltf = { version = "1.4", features = ["utils", "names"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+rapier3d = "0.36.1"
 aetheria-core = { path = "crates/aetheria-core" }
 aetheria-assets = { path = "crates/aetheria-assets" }
+aetheria-physics = { path = "crates/aetheria-physics" }
 aetheria-render = { path = "crates/aetheria-render" }
 
 [profile.release]

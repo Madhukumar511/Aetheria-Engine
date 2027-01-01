@@ -99,6 +99,14 @@ impl GrassCrushZone {
     }
 }
 
+/// Shared colored line vertex for single-draw-call wireframe debug rendering (`LineList`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct DebugLineVertex {
+    pub pos: [f32; 3],
+    pub color: [f32; 4],
+}
+
 /// Build 2–3 overlapping crush spheres along a vehicle/car chassis so no grass ever enters the cabin or hood.
 pub fn vehicle_grass_crush_zones(center: Vec3, yaw: f32, half_length: f32, half_width: f32) -> [GrassCrushZone; 2] {
     let fwd = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
